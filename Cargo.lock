@@ -163,6 +163,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "teeka-cli"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "teeka-core",
+]
+
+[[package]]
 name = "teeka-core"
 version = "0.1.0"
 dependencies = [
