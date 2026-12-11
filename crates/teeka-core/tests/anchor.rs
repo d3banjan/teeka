@@ -1,0 +1,253 @@
+//! Re-anchoring quotes in changed text, and drift detection.
+//! Every case is deterministic: fixed texts, and a fixed-seed generator for
+//! the randomized edits.
+
+use teeka_core::anchor::{
+    Options, Snapshot, Status, TextAnchor, TextQuoteSelector, Via, anchor, anchor_quote,
+    find_quote, reanchor,
+};
+
+const DOC: &str = "Alpha opens the report. The river rose two metres overnight. \
+                   Crews closed the bridge at dawn. Beta closes the report.";
+
+fn opts() -> Options {
+    Options::default()
+}
+
+fn quote_anchor(text: &str, quote: &str) -> TextAnchor {
+    anchor_quote(&Snapshot::new(text), quote, &opts()).unwrap()
+}
+
+fn slice(text: &str, span: &std::ops::Range<usize>) -> String {
+    text.chars().skip(span.start).take(span.len()).collect()
+}
+
+fn resolve(a: &TextAnchor, new: &str) -> (Option<String>, Status, Via) {
+    let r = reanchor(a, new, &opts());
+    (r.span.as_ref().map(|s| slice(new, s)), r.status, r.via)
+}
+
+#[test]
+fn same_text_is_unchanged() {
+    let a = quote_anchor(DOC, "The river rose two metres");
+    assert_eq!(
+        resolve(&a, DOC),
+        (
+            Some("The river rose two metres".into()),
+            Status::Unchanged,
+            Via::Position
+        )
+    );
+}
+
+#[test]
+fn insert_before_is_a_move() {
+    let a = quote_anchor(DOC, "closed the bridge");
+    let new = DOC.replace("Alpha opens", "Alpha, in a short note, opens");
+    assert_eq!(
+        resolve(&a, &new),
+        (Some("closed the bridge".into()), Status::Moved, Via::Quote)
+    );
+}
+
+#[test]
+fn edit_inside_is_drift() {
+    let a = quote_anchor(DOC, "The river rose two metres overnight.");
+    let new = DOC.replace("two metres", "three metres");
+    let (text, status, via) = resolve(&a, &new);
+    assert_eq!(
+        text.as_deref(),
+        Some("The river rose three metres overnight.")
+    );
+    assert_eq!((status, via), (Status::Changed, Via::Fuzzy));
+    assert!(status.is_drift());
+}
+
+#[test]
+fn deleted_span_is_orphaned() {
+    let a = quote_anchor(DOC, "Crews closed the bridge at dawn.");
+    let new = DOC.replace(" Crews closed the bridge at dawn.", "");
+    assert_eq!(resolve(&a, &new), (None, Status::Orphaned, Via::None));
+}
+
+#[test]
+fn rewritten_span_is_orphaned() {
+    let a = quote_anchor(DOC, "Crews closed the bridge at dawn.");
+    let new = DOC.replace(
+        "Crews closed the bridge at dawn.",
+        "Nobody knew what came next, either.",
+    );
+    assert_eq!(resolve(&a, &new).1, Status::Orphaned);
+}
+
+#[test]
+fn cut_and_paste_is_a_move() {
+    let a = quote_anchor(DOC, "Crews closed the bridge at dawn.");
+    let new = "Crews closed the bridge at dawn. Alpha opens the report. \
+               The river rose two metres overnight. Beta closes the report.";
+    assert_eq!(
+        resolve(&a, new),
+        (
+            Some("Crews closed the bridge at dawn.".into()),
+            Status::Moved,
+            Via::Quote
+        )
+    );
+}
+
+#[test]
+fn inverted_position_does_not_panic() {
+    let mut a = quote_anchor(DOC, "closed the bridge");
+    (a.position.start, a.position.end) = (a.position.end, a.position.start);
+    assert_eq!(resolve(&a, DOC).2, Via::Quote);
+}
+
+#[test]
+fn find_quote_without_position() {
+    let q = TextQuoteSelector {
+        exact: "bridge".into(),
+        prefix: "the ".into(),
+        suffix: String::new(),
+    };
+    assert_eq!(
+        find_quote("a bridge; the bridge", &q, 0, &opts()),
+        Some((14..20, true))
+    );
+    let q = TextQuoteSelector {
+        exact: "bridges".into(),
+        prefix: String::new(),
+        suffix: String::new(),
+    };
+    assert_eq!(
+        find_quote("the bridge fell", &q, 0, &opts()),
+        Some((4..10, false))
+    );
+}
+
+#[test]
+fn duplicate_quote_resolved_by_context() {
+    let old = "red apple, green pear, red apple, blue plum";
+    let a = anchor(&Snapshot::new(old), 23..32, &opts()).unwrap();
+    assert_eq!(a.quote.exact, "red apple");
+    let new = format!("fruit: {old}");
+    let r = reanchor(&a, &new, &opts());
+    assert_eq!(r.span, Some(30..39));
+    assert_eq!(r.status, Status::Moved);
+}
+
+#[test]
+fn positions_count_code_points() {
+    let old = "naïve café 🙂 menu: crème brûlée";
+    let a = anchor_quote(&Snapshot::new(old), "crème brûlée", &opts()).unwrap();
+    assert_eq!((a.position.start, a.position.end), (19, 31));
+    let new = format!("🙂🙂 {old}");
+    let r = reanchor(&a, &new, &opts());
+    assert_eq!(r.span, Some(22..34));
+    assert_eq!(r.status, Status::Moved);
+}
+
+// ---- randomized edits with a fixed seed ----
+
+/// xorshift64*: tiny, dependency-free, same sequence on every platform.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}
+
+const WORDS: &[&str] = &[
+    "river", "bridge", "report", "dawn", "crew", "metre", "rose", "closed", "north", "south",
+    "storm", "rain", "road", "town", "mayor", "said", "water", "level", "fell", "early", "late",
+    "week",
+];
+
+fn words(rng: &mut Rng, n: usize) -> Vec<String> {
+    (0..n)
+        .map(|_| WORDS[rng.below(WORDS.len())].to_owned())
+        .collect()
+}
+
+/// Edits only outside the anchored words never cause drift.
+#[test]
+fn random_edits_outside_span_keep_the_quote() {
+    let mut rng = Rng(0x7eeca);
+    for case in 0..200 {
+        let mut doc = words(&mut rng, 120);
+        // A distinctive span so selector search has a unique answer.
+        let at = 40 + rng.below(40);
+        doc.splice(
+            at..at,
+            ["ZETA", "quoted", "words", "OMEGA"].map(String::from),
+        );
+        let old = doc.join(" ");
+        let a = anchor_quote(&Snapshot::new(&old), "ZETA quoted words OMEGA", &opts()).unwrap();
+
+        for _ in 0..1 + rng.below(8) {
+            let span_at = doc.iter().position(|w| w == "ZETA").unwrap();
+            let i = rng.below(doc.len() + 1);
+            if i > span_at && i <= span_at + 4 {
+                continue;
+            }
+            if rng.below(2) == 0 || i == doc.len() || i == span_at {
+                let n = 1 + rng.below(5);
+                let new_words = words(&mut rng, n);
+                doc.splice(i..i, new_words);
+            } else {
+                doc.remove(i);
+            }
+        }
+        let new = doc.join(" ");
+        {
+            let r = reanchor(&a, &new, &opts());
+            let span = r
+                .span
+                .clone()
+                .unwrap_or_else(|| panic!("case {case}: orphaned"));
+            assert_eq!(slice(&new, &span), "ZETA quoted words OMEGA", "case {case}");
+            assert!(!r.status.is_drift(), "case {case}: {r:?}");
+        }
+    }
+}
+
+/// Replacing one word inside the span is always reported as drift, and the
+/// span still covers the edited text.
+#[test]
+fn random_edits_inside_span_are_drift() {
+    let mut rng = Rng(0xd21f7);
+    for case in 0..200 {
+        let mut doc = words(&mut rng, 80);
+        let at = 20 + rng.below(40);
+        let span_words = ["ZETA", "first", "second", "third", "OMEGA"].map(String::from);
+        doc.splice(at..at, span_words);
+        let old = doc.join(" ");
+        let a = anchor_quote(
+            &Snapshot::new(&old),
+            "ZETA first second third OMEGA",
+            &opts(),
+        )
+        .unwrap();
+
+        let k = 1 + rng.below(3);
+        doc[at + k] = "CHANGED".into();
+        let new = doc.join(" ");
+        let mut expected = ["ZETA", "first", "second", "third", "OMEGA"];
+        expected[k] = "CHANGED";
+        {
+            let r = reanchor(&a, &new, &opts());
+            assert_eq!(r.status, Status::Changed, "case {case}");
+            assert_eq!(
+                slice(&new, &r.span.unwrap()),
+                expected.join(" "),
+                "case {case}"
+            );
+        }
+    }
+}
