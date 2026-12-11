@@ -1,0 +1,8 @@
+[package]
+name = "teeka-core"
+description = "Format-agnostic core of Teeka: anchors, re-anchoring and drift detection"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
