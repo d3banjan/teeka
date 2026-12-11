@@ -1,0 +1,17 @@
+[package]
+name = "teeka-cli"
+description = "Command-line front end for teeka-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "teeka"
+path = "src/main.rs"
+
+[dependencies]
+teeka-core = { path = "../teeka-core" }
+serde.workspace = true
+serde_json.workspace = true
