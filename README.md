@@ -10,15 +10,17 @@ pijul-core store; the core knows nothing about pijul or file formats.
 
 ## Status
 
-Only the core exists so far (`crates/teeka-core`, Apache-2.0, no pijul):
+Two library crates exist so far.
+
+`crates/teeka-core` (Apache-2.0, no pijul):
 
 - `pointer`: section pointers over permanent line IDs.
   - A pointer is anchored on the section heading's line ID, falls back to the
     first body line, and runs to the next heading of the same or a higher
     level. A quote selector can narrow it to a phrase.
   - `LineGraph` is the store's view of a document: live lines in order, and
-    whether an ID is alive, tombstoned or unknown. The store crate will
-    implement it with pijul-core; `DocView` is an in-memory version.
+    whether an ID is alive, tombstoned or unknown. `teeka-store` implements
+    it with pijul-core; `DocView` is an in-memory version.
   - `MoveMap` is the old-to-new ID map that move, swap and reorder patches
     carry in their `teeka` metadata. Pijul records a move as delete plus
     insert, so without it a moved section looks deleted.
@@ -29,6 +31,18 @@ Only the core exists so far (`crates/teeka-core`, Apache-2.0, no pijul):
 - `anchor`: W3C `TextQuoteSelector` and `TextPositionSelector` over frozen
   source snapshots, re-anchoring by quote, and drift status. Offsets are
   Unicode code points, as the W3C model requires.
+
+`crates/teeka-store` (GPL-3.0-or-later, links pijul-core):
+
+- One pijul store per workspace under `.teeka/`. `track` records a
+  document's first version and `record_external` a later one; both record
+  from text in memory, so the store never writes the user's files.
+- `render` returns the live lines, each with its permanent ID
+  (change hash, byte offset).
+- `view` implements the core's `LineGraph`, telling tombstoned IDs from
+  ones the document never had. `markdown_heading` marks Markdown headings.
+- Proposals, moves, merge rules and the hash check come next; the design
+  and build order are in [docs/teeka-store-spec.md](docs/teeka-store-spec.md).
 
 ### How quote re-anchoring works
 
@@ -43,11 +57,11 @@ snapshots (web pages have no history here) and for phrases inside a section:
    tail, ranking every compatible head and tail pair.
 4. Otherwise orphaned.
 
-### Licensing plan
+### Licensing
 
-The core stays Apache-2.0. A `teeka-store` crate will wrap pijul-core
-(GPL-2.0-or-later), so the `teeka` CLI that links it will ship as GPL-3.0.
-The CLI in this repo does not link pijul yet.
+The core stays Apache-2.0. `teeka-store` wraps pijul-core
+(GPL-2.0-or-later) and is GPL-3.0-or-later, with its own `LICENSE`. The
+`teeka` CLI will ship as GPL-3.0 once it links the store; it does not yet.
 
 ## Use from the benchmark
 
