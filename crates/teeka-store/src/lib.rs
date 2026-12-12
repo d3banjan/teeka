@@ -8,7 +8,7 @@
 //! The store never writes the user's documents. It records text it is
 //! given, one file at a time, through an in-memory working copy.
 
-use pijul_core::change::{Change, ChangeHeader};
+use pijul_core::change::{Atom, Change, ChangeHeader};
 use pijul_core::changestore::ChangeStore;
 use pijul_core::changestore::filesystem::FileSystem;
 use pijul_core::pristine::Base32;
@@ -21,8 +21,9 @@ use pijul_core::{
     MutTxnTExt, RecordBuilder, TreeTxnT, Vertex,
 };
 use serde_json::json;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use teeka_core::pointer::LineId;
+use teeka_core::pointer::{Line, LineGraph, LineId, LineState};
 
 /// Directory, under the workspace root, that holds the store.
 pub const STORE_DIR: &str = ".teeka";
@@ -207,6 +208,84 @@ impl Store {
         })
     }
 
+    /// The store's view of `path` on `at`, for the core's pointer
+    /// resolution. `heading` tells which lines are headings and at what
+    /// level; [`markdown_heading`] does that for Markdown.
+    ///
+    /// Telling a tombstone from an unknown ID needs every line the file
+    /// ever had, so this reads every patch on `at` once.
+    pub fn view(
+        &self,
+        path: &str,
+        at: Channel,
+        heading: impl Fn(&str) -> Option<u8>,
+    ) -> Result<StoreView> {
+        let rendered = self.render(path, at)?;
+        let known = self.known_lines(path, at)?;
+        let lines: Vec<Line> = rendered
+            .lines
+            .into_iter()
+            .map(|(id, text)| Line {
+                heading: heading(&text),
+                id,
+                text,
+            })
+            .collect();
+        let index = lines
+            .iter()
+            .enumerate()
+            .map(|(i, l)| (l.id.clone(), i))
+            .collect();
+        Ok(StoreView {
+            lines,
+            index,
+            known,
+        })
+    }
+
+    /// Every line ID `path` has ever had on `at`, alive or not: the lines
+    /// of each vertex that a patch on `at` added to this file.
+    fn known_lines(&self, path: &str, at: Channel) -> Result<HashSet<LineId>> {
+        let txn = self.txn()?;
+        let channel = open_channel(&txn, at)?;
+        let t = txn.read();
+        let inode =
+            pijul_core::fs::find_inode(&*t, path).map_err(|_| Error::NotTracked(path.into()))?;
+        let inode = *t
+            .get_inodes(&inode, None)
+            .map_err(pijul)?
+            .ok_or_else(|| Error::NotTracked(path.into()))?;
+        let inode_change: Hash = (*t.get_external(&inode.change).map_err(pijul)?).into();
+        let mut hashes = Vec::new();
+        for entry in
+            pijul_core::pristine::changeid_log(&*t, &*channel.read(), 0u64.into()).map_err(pijul)?
+        {
+            let (_, pair) = entry.map_err(pijul)?;
+            hashes.push(Hash::from(*t.get_external(&pair.a).map_err(pijul)?));
+        }
+        drop(t);
+        let mut known = HashSet::new();
+        for hash in hashes {
+            let change = self.changes.get_change(&hash)?;
+            for hunk in &change.changes {
+                for atom in hunk.iter() {
+                    let Atom::NewVertex(v) = atom else { continue };
+                    let owner = v.inode.change.unwrap_or(hash);
+                    if owner != inode_change || v.inode.pos != inode.pos {
+                        continue;
+                    }
+                    let (start, end) = (v.start.0.as_u64() as usize, v.end.0.as_u64() as usize);
+                    let mut offset = start;
+                    for line in change.contents[start..end].split_inclusive(|b| *b == b'\n') {
+                        known.insert(LineId::new(hash.to_base32(), offset as u64));
+                        offset += line.len();
+                    }
+                }
+            }
+        }
+        Ok(known)
+    }
+
     fn txn(&self) -> Result<ArcTxn<Txn>> {
         self.pristine.arc_txn_begin().map_err(pijul)
     }
@@ -288,6 +367,44 @@ impl Store {
         .map_err(pijul)?;
         Ok(hash)
     }
+}
+
+/// A document as the core sees it: live lines in order, and every line ID
+/// the document has ever had, so that removed lines read as tombstones.
+#[derive(Clone, Debug)]
+pub struct StoreView {
+    lines: Vec<Line>,
+    index: HashMap<LineId, usize>,
+    known: HashSet<LineId>,
+}
+
+impl LineGraph for StoreView {
+    fn lines(&self) -> &[Line] {
+        &self.lines
+    }
+
+    fn state(&self, id: &LineId) -> LineState {
+        match self.index.get(id) {
+            Some(&i) => LineState::Alive(i),
+            None if self.known.contains(id) => LineState::Tombstoned,
+            None => LineState::Unknown,
+        }
+    }
+}
+
+/// Markdown ATX heading level: one to six `#` after at most three spaces,
+/// then a space or the end of the line. Fenced code is not tracked, so a
+/// `#` comment inside a code block reads as a heading.
+pub fn markdown_heading(line: &str) -> Option<u8> {
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    if indent > 3 {
+        return None;
+    }
+    let rest = &line[indent..];
+    let level = rest.len() - rest.trim_start_matches('#').len();
+    let after = &rest[level..];
+    ((1..=6).contains(&level) && (after.is_empty() || after.starts_with([' ', '\t'])))
+        .then_some(level as u8)
 }
 
 fn open_channel(txn: &ArcTxn<Txn>, at: Channel) -> Result<ChannelRef<Txn>> {
