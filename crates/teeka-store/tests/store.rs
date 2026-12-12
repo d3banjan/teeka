@@ -1,6 +1,7 @@
 //! Store behaviour on temporary workspaces with synthetic text.
 
-use teeka_store::{STORE_DIR, Store};
+use pijul_core::pristine::Base32;
+use teeka_store::{Channel, STORE_DIR, Store};
 
 #[test]
 fn open_creates_the_store_layout_and_reopens() {
@@ -12,4 +13,110 @@ fn open_creates_the_store_layout_and_reopens() {
     assert!(dir.join("changes").is_dir());
     drop(store);
     Store::open(ws.path()).unwrap();
+}
+
+const DOC: &str =
+    "# Notes\nRust 1.80 stabilised LazyCell.\nThe source says 2024-07-25.\n## Later\nTail.\n";
+
+#[test]
+fn tracked_text_renders_back_with_one_id_per_line() {
+    let ws = tempfile::tempdir().unwrap();
+    let mut store = Store::open(ws.path()).unwrap();
+    let hash = store.track("notes.md", DOC).unwrap();
+    let r = store.render("notes.md", Channel::Main).unwrap();
+    assert_eq!(r.text(), DOC);
+    assert_eq!(r.lines.len(), 5);
+    // Every line of the first version comes from the tracking patch.
+    assert!(r.lines.iter().all(|(id, _)| id.change == hash.to_base32()));
+    let mut ids: Vec<_> = r.lines.iter().map(|(id, _)| id.clone()).collect();
+    ids.dedup();
+    assert_eq!(ids.len(), 5);
+}
+
+#[test]
+fn ids_survive_edits_and_reopening() {
+    let ws = tempfile::tempdir().unwrap();
+    let mut store = Store::open(ws.path()).unwrap();
+    store.track("notes.md", DOC).unwrap();
+    let before = store.render("notes.md", Channel::Main).unwrap();
+
+    let edited = "# Notes\nAdded above.\nRust 1.80 stabilised LazyCell.\nThe source says 2024-07-26.\n## Later\nTail.\n";
+    let hash = store.record_external("notes.md", edited).unwrap().unwrap();
+    drop(store);
+    let store = Store::open(ws.path()).unwrap();
+    let after = store.render("notes.md", Channel::Main).unwrap();
+    assert_eq!(after.text(), edited);
+
+    let id = |r: &teeka_store::Rendered, text: &str| {
+        r.lines
+            .iter()
+            .find(|(_, l)| l == text)
+            .map(|(id, _)| id.clone())
+            .unwrap()
+    };
+    // Untouched lines keep their IDs; the rewritten and added lines are new.
+    for kept in [
+        "# Notes",
+        "Rust 1.80 stabilised LazyCell.",
+        "## Later",
+        "Tail.",
+    ] {
+        assert_eq!(id(&before, kept), id(&after, kept), "{kept}");
+    }
+    assert_eq!(id(&after, "Added above.").change, hash.to_base32());
+    assert_eq!(
+        id(&after, "The source says 2024-07-26.").change,
+        hash.to_base32()
+    );
+}
+
+#[test]
+fn documents_in_one_workspace_do_not_disturb_each_other() {
+    let ws = tempfile::tempdir().unwrap();
+    let mut store = Store::open(ws.path()).unwrap();
+    store.track("notes/a.md", DOC).unwrap();
+    store.track("notes/b.md", "# B\nbee\n").unwrap();
+    store.track("c.md", "# C\nsea\n").unwrap();
+    store
+        .record_external("notes/a.md", "# Notes\nshort\n")
+        .unwrap();
+    store.record_external("c.md", "# C\nocean\n").unwrap();
+    let text = |p| store.render(p, Channel::Main).unwrap().text();
+    assert_eq!(text("notes/a.md"), "# Notes\nshort\n");
+    assert_eq!(text("notes/b.md"), "# B\nbee\n");
+    assert_eq!(text("c.md"), "# C\nocean\n");
+}
+
+#[test]
+fn text_without_a_final_newline_round_trips() {
+    let ws = tempfile::tempdir().unwrap();
+    let mut store = Store::open(ws.path()).unwrap();
+    let text = "# Notes\nno newline at the end";
+    store.track("notes.md", text).unwrap();
+    assert_eq!(
+        store.render("notes.md", Channel::Main).unwrap().text(),
+        text
+    );
+    assert!(store.record_external("notes.md", text).unwrap().is_none());
+    store
+        .record_external("notes.md", "# Notes\nnow with one\n")
+        .unwrap();
+    let r = store.render("notes.md", Channel::Main).unwrap();
+    assert_eq!(r.text(), "# Notes\nnow with one\n");
+}
+
+#[test]
+fn unchanged_text_records_nothing_and_tracking_twice_fails() {
+    let ws = tempfile::tempdir().unwrap();
+    let mut store = Store::open(ws.path()).unwrap();
+    store.track("notes.md", DOC).unwrap();
+    assert!(store.record_external("notes.md", DOC).unwrap().is_none());
+    assert!(matches!(
+        store.track("notes.md", DOC),
+        Err(teeka_store::Error::AlreadyTracked(_))
+    ));
+    assert!(matches!(
+        store.render("other.md", Channel::Main),
+        Err(teeka_store::Error::NotTracked(_))
+    ));
 }

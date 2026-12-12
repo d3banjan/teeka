@@ -17,6 +17,7 @@ pijul-core = { version = "=1.0.0-beta.27", default-features = false, features = 
     "git2",
     "ondisk-repos",
 ] }
+jiff = "0.2"
 serde_json.workspace = true
 thiserror = "2"
 
