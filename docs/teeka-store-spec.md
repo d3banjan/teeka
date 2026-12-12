@@ -1,0 +1,211 @@
+# teeka-store: spec and implementation plan
+
+Design of the crate that embeds pijul-core, and the order it is built in.
+
+## Purpose
+
+`teeka-store` is the only crate that links pijul-core. It gives every line of
+every tracked document a permanent ID, records changes as patches, keeps
+proposals apart from approved text, and hands the Apache core what it needs:
+a `LineGraph` per document and a `MoveMap`. Everything about pointers,
+sections, quotes and refs stays in `teeka-core`.
+
+## Constraints
+
+- Embed pijul-core; the `teeka` binary ships as GPL-3.0; `teeka-core` stays Apache-2.0 with no pijul dependency
+- Pijul atoms are lines (record separator `\n`); pointers are sections over line IDs
+- One pijul store per workspace, under `.teeka/`; sidecars stay per document
+- No encryption; consistency by a hash check before every command
+- Move, swap and reorder patches are built by the command, not by diffing text; the noun and ID map go in the patch's hashed `metadata` under a `teeka` key, merged into pijul's own JSON
+- Patches are the truth; the pending view and pointer index are rebuilt
+- Approval is per commit (patches plus an intent), like a PR
+- No watcher, no daemon; work happens when a command runs
+
+## Dependency
+
+```toml
+[dependencies]
+pijul-core = { version = "=1.0.0-beta.27", default-features = false,
+               features = ["text-changes", "git2", "ondisk-repos"] }
+```
+
+- Pinned exactly: the API breaks between betas.
+- `git2` is required: the crate does not compile without it.
+- `ondisk-repos` brings `mmap` and `zstd`. `mmap` matters: without it the
+  anonymous pristine is allocated uninitialised and fails at random.
+- Crate `license = "GPL-3.0-or-later"`. `teeka-cli` changes to GPL-3.0 in the
+  same PR that makes it depend on `teeka-store`.
+
+## On-disk layout
+
+```
+<workspace>/
+  notes/foo.md                 approved document, read-only on disk
+  .teeka/
+    changes/AB/ABCD….change    pijul patches, content-addressed (truth)
+    pristine/db                sanakirja graph (cache, never synced)
+    log                        approved patch hashes in apply order (truth)
+    notes/foo.md               sidecar: hash, commits and intents, pointer index
+    pending/notes/foo.md       rendered pending view (cache)
+```
+
+- **Truth:** patch files, `log`, sidecars. **Cache:** `pristine/`,
+  `pending/`, the sidecar's pointer-index section.
+- The pristine is rebuildable by applying `log` in order, so it
+  goes in `.stignore` and each machine builds its own. Syncthing then only
+  ever merges sets of immutable patch files plus small text files.
+
+## Concepts mapped to pijul
+
+| Teeka | Pijul |
+| --- | --- |
+| Document | a file in the one workspace pristine (`add_file`) |
+| Line ID | `(change hash, byte offset)`, from `output_file` vertices split at `\n` |
+| Tombstone | vertex present in the channel graph but not alive |
+| Approved state | channel `main` |
+| Open patchset / proposal | a channel `p/<id>` forked from `main` |
+| Patch | one pijul change; header message = the commit's intent |
+| Noun | `metadata` JSON: `{"teeka": {"kind": …, "commit": "p3", …}}` |
+| Approve | apply the proposal's changes to `main` (through a scratch channel, below) |
+| Deny | drop the proposal channel; its change files are left for later pruning |
+
+## API sketch
+
+```rust
+pub struct Store { /* pristine, change store, workspace root */ }
+
+impl Store {
+    pub fn open(root: &Path) -> Result<Store>;          // creates .teeka/ on first use
+    pub fn track(&mut self, path: &str, text: &str) -> Result<Hash>;
+
+    // Reading
+    pub fn view(&self, path: &str, at: Channel) -> Result<StoreView>; // impl LineGraph
+    pub fn moves(&self, path: &str, at: Channel) -> Result<MoveMap>;  // from nouns
+    pub fn render(&self, path: &str, at: Channel) -> Result<Rendered>; // text + conflict blocks
+
+    // Proposals
+    pub fn open_proposal(&mut self, intent: &str) -> Result<ProposalId>;
+    pub fn stage_text(&mut self, p: ProposalId, path: &str, new_text: &str) -> Result<Hash>;
+    pub fn stage_move(&mut self, p: ProposalId, path: &str,
+                      block: Range<LineId>, before: Option<LineId>) -> Result<[Hash; 2]>;
+    pub fn stage_swap(…) -> Result<Vec<Hash>>;
+    pub fn stage_reorder(…) -> Result<Vec<Hash>>;
+    pub fn approve(&mut self, p: ProposalId) -> Result<ApproveReport>;
+    pub fn deny(&mut self, p: ProposalId) -> Result<()>;
+
+    // Consistency
+    pub fn check(&self, path: &str) -> Result<HashCheck>;
+    pub fn record_external(&mut self, path: &str, text: &str) -> Result<Hash>;
+}
+```
+
+- `StoreView` implements `teeka_core::pointer::LineGraph`. `state(id)` is
+  `Alive(i)` if the ID is in the rendered lines, `Tombstoned` if `find_block`
+  finds its vertex in the channel graph, else `Unknown`.
+- Heading levels come from a classifier the caller passes in
+  (`Fn(&str) -> Option<u8>`), so the store stays format-agnostic. Markdown ATX
+  headings are the only classifier for now.
+- The store never touches the user's files. Recording uses an in-memory
+  working copy holding just the one document (one file at a time). The CLI
+  writes files and flips the read-only bit.
+- `LineId.change` in core is a `String`; the store uses pijul's base32 hash.
+
+## Recording
+
+- `stage_text` records the diff between the proposal's current render and
+  `new_text`, with the default line separator. Used by `edit`, `insert`, and
+  `teeka edit` in `$EDITOR` (diff of the saved pending file).
+- Every patch gets `{"teeka": {"kind": "edit" | "move-out" | "move-in" |
+  "external" | "resolve", "commit": "<proposal id>"}}`. The noun is merged
+  into whatever pijul already put in `metadata` (`replaces`, `root`), never
+  overwritten.
+- Timestamps come from the clock. Message = the proposal's intent.
+
+## Moves, swaps and reorders
+
+Built from the command, so the ID map is exact.
+
+- **Two records per move.** Record one patch that deletes the block
+  (`move-out`, listing the old IDs), then one that inserts the same text at
+  the destination (`move-in`, carrying the map). Because each record is a
+  pure delete or a pure insert, pijul's diff cannot pick a different block as
+  "moved", as a text diff of a reorder can. Neither patch needs any
+  hand-built hunk.
+- The `move-in` patch cannot name its own hash before it is hashed, so the map
+  stores new lines as self-relative offsets: `"map": [["<old id>", <offset>], …]`.
+  `moves()` turns them into `LineId { change: <that patch's hash>, offset }`.
+- `swap(a, b)` = move `b` before `a`. `reorder(order)` = keep the longest run
+  already in order and move each other block, so k moves make 2k patches.
+- All of them stay inside one commit, which is the unit of approval.
+
+## Approving and merging
+
+1. Fork a scratch channel from `main`.
+2. Apply the proposal's patches to it in order.
+3. If `main` moved since the proposal was opened, this is a merge. Render with
+   conflict blocks, and run the merge rules.
+4. If no review items remain: record a `resolve` patch for anything the rules
+   changed, apply the proposal's patches plus that patch to `main`, append them
+   to `log`, update sidecars, and drop both channels.
+5. Otherwise leave `main` untouched and return the review items. The proposal
+   stays open; the reviewer fixes it with `teeka edit` and approves again.
+
+Merge rules, checked on eleven two-sided scenarios applied in both orders:
+
+| Rule | Does |
+| --- | --- |
+| R1 replay | an edit to lines the other side moved is applied to the moved copy |
+| R2 collapse | an order conflict whose sides are identical keeps one side |
+| R3 flag | a line one side deleted outright and the other rewrote goes to review |
+| R4 adjacency | an insert whose next line the other side replaced goes before the replacement |
+
+- The rules live in `teeka-core` (new `merge` module, Apache),
+  as pure functions over a base view, two side deltas, their move maps and
+  the merged items. The store only produces those inputs. That keeps the GPL
+  crate thin and lets the rules be tested without pijul.
+- Merges also happen on `reindex` when patch files arrive by sync from another
+  machine: the same path, applied to `main`.
+- Deferred: one block moved to two places, move vs delete of the same block,
+  chained moves across commits, three or more sides, cyclic conflicts.
+
+## Hash check
+
+- After every bake the sidecar stores `blake3(file bytes)` and `main`'s pijul
+  Merkle state.
+- Every command first compares the file on disk with the stored hash, and the
+  pristine's Merkle with the stored Merkle.
+- File mismatch: an external edit. The CLI decides what to do (open question 3
+  in the CLI spec); the store offers `record_external`.
+- Merkle mismatch: the pristine is out of step with `log` (partial sync, crash).
+  Rebuild the pristine from `log`.
+- The pending view has its own hash in the sidecar; a mismatch there means the
+  person saved the pending file, so it is diffed and staged into the proposal.
+
+## Testing
+
+- IDs stable across an edit; tombstones and unknown IDs told apart.
+- The eleven merge scenarios in both orders, with the four rules.
+- Moves: a pointer into a moved section resolves `moved`; an edit in `$EDITOR`
+  that moves text resolves `changed`.
+- Hash check: a write that bypasses the CLI is caught; a deleted pristine is
+  rebuilt from `log` and gives the same Merkle.
+- All tests run on temp directories with synthetic text. No network.
+
+## Implementation plan
+
+Each step is one PR.
+
+1. **Skeleton.** `crates/teeka-store` (GPL-3.0-or-later), pinned dependency,
+   `Store::open`, `track`, `view` (implements `LineGraph`), `render`. Tests:
+   stable IDs, tombstones, unknown IDs. The CLI does not link it yet.
+2. **Proposals and hash check.** Proposal channels, `stage_text`, `approve`
+   without merging (fast-forward only), `deny`, `log`, sidecar hash and
+   Merkle, `check`, `record_external`, pristine rebuild from `log`.
+3. **Moves.** `stage_move`, `stage_swap`, `stage_reorder` with two records per
+   move; noun merging into pijul's metadata; `moves()` builds the `MoveMap`.
+   Tests through `teeka_core::pointer::resolve`.
+4. **Merge rules.** `teeka-core::merge` (Apache) with R1 to R4; store-side
+   inputs and the scratch-channel approve; the 11 ported scenarios.
+5. **CLI wiring.** `teeka-cli` links the store and becomes GPL-3.0; verbs
+   `edit`, `insert`, `swap`, `reorder`, `propose`, `review`, `approve`,
+   `deny`, `reindex`, `status`, with the JSON output from the CLI spec.
