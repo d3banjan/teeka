@@ -1,0 +1,24 @@
+[package]
+name = "teeka-store"
+description = "Permanent line IDs for Teeka documents, backed by pijul-core"
+version.workspace = true
+edition.workspace = true
+license = "GPL-3.0-or-later"
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+teeka-core = { path = "../teeka-core" }
+# Pinned exactly: the pijul-core API breaks between betas. `git2` is
+# required to compile; `ondisk-repos` brings `mmap` (the non-mmap pristine
+# is allocated uninitialised) and `zstd` (on-disk change files).
+pijul-core = { version = "=1.0.0-beta.27", default-features = false, features = [
+    "text-changes",
+    "git2",
+    "ondisk-repos",
+] }
+serde_json.workspace = true
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"
