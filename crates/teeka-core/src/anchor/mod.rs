@@ -218,6 +218,22 @@ pub fn reanchor(anchor: &TextAnchor, new: &str, opts: &Options) -> Resolution {
     }
 }
 
+/// How many times `anchor`'s full pattern (prefix, quote and suffix) occurs
+/// in `text`, overlaps included. More than one means only the stored
+/// position tells the copies apart, so an edit that shifts the text can make
+/// re-anchoring pick the wrong copy. Benchmarks and tests track this rate.
+pub fn pattern_count(anchor: &TextAnchor, text: &str) -> usize {
+    let q = &anchor.quote;
+    let pat = chars(&format!("{}{}{}", q.prefix, q.exact, q.suffix));
+    let t = chars(text);
+    if pat.is_empty() || pat.len() > t.len() {
+        return 0;
+    }
+    t.windows(pat.len())
+        .filter(|w| *w == pat.as_slice())
+        .count()
+}
+
 /// Find a quote in `text` with no stored position: exact first, then fuzzy,
 /// ties broken toward `expected`. Returns the code-point span and whether
 /// the text there is exactly the quote.

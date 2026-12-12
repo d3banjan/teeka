@@ -4,7 +4,7 @@
 
 use teeka_core::anchor::{
     Options, Snapshot, Status, TextAnchor, TextQuoteSelector, Via, anchor, anchor_quote,
-    find_quote, reanchor,
+    find_quote, pattern_count, reanchor,
 };
 
 const DOC: &str = "Alpha opens the report. The river rose two metres overnight. \
@@ -122,6 +122,27 @@ fn find_quote_without_position() {
         find_quote("the bridge fell", &q, 0, &opts()),
         Some((4..10, false))
     );
+}
+
+/// Repeated boilerplate longer than the context makes an anchor ambiguous:
+/// its whole pattern (quote plus context) occurs more than once, and only
+/// the stored position separates the copies. pattern_count flags this.
+#[test]
+fn ambiguous_anchors_are_flagged() {
+    let block = "Figures are provisional and may be revised later without any notice to readers.";
+    let doc = format!("Intro. {block} Middle. {block} End.");
+    let snap = Snapshot::new(&doc);
+
+    // Text outside the boilerplate: unique.
+    let a = anchor_quote(&snap, "Middle.", &opts()).unwrap();
+    assert_eq!(pattern_count(&a, &doc), 1);
+
+    // The middle of a copy: all 32 code points of context on each side are
+    // boilerplate too, so the pattern matches both copies.
+    let n = block.chars().count();
+    let first = "Intro. ".chars().count();
+    let a = anchor(&snap, first + n / 2..first + n / 2 + 5, &opts()).unwrap();
+    assert_eq!(pattern_count(&a, &doc), 2);
 }
 
 #[test]
