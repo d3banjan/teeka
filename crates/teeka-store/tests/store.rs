@@ -120,3 +120,68 @@ fn unchanged_text_records_nothing_and_tracking_twice_fails() {
         Err(teeka_store::Error::NotTracked(_))
     ));
 }
+
+mod view {
+    use super::DOC;
+    use teeka_core::pointer::{LineGraph, LineId, LineState};
+    use teeka_store::{Channel, Store, markdown_heading};
+
+    #[test]
+    fn live_removed_and_foreign_ids_are_told_apart() {
+        let ws = tempfile::tempdir().unwrap();
+        let mut store = Store::open(ws.path()).unwrap();
+        store.track("notes.md", DOC).unwrap();
+        store
+            .track("other.md", "# Other\nSomething else.\n")
+            .unwrap();
+        let v0 = store
+            .view("notes.md", Channel::Main, markdown_heading)
+            .unwrap();
+        let rewritten = v0.lines()[2].id.clone();
+        let other = store
+            .view("other.md", Channel::Main, markdown_heading)
+            .unwrap();
+        let foreign = other.lines()[1].id.clone();
+
+        let edited = DOC.replace("2024-07-25", "2024-07-26");
+        store.record_external("notes.md", &edited).unwrap();
+        let v1 = store
+            .view("notes.md", Channel::Main, markdown_heading)
+            .unwrap();
+
+        assert_eq!(v1.state(&v0.lines()[1].id), LineState::Alive(1));
+        assert_eq!(v1.state(&rewritten), LineState::Tombstoned);
+        // A line of another document, and an ID no patch made, are unknown here.
+        assert_eq!(v1.state(&foreign), LineState::Unknown);
+        assert_eq!(
+            v1.state(&LineId::new("NOSUCHCHANGE", 0)),
+            LineState::Unknown
+        );
+        assert_eq!(
+            v1.state(&LineId::new(rewritten.change.clone(), 1)),
+            LineState::Unknown
+        );
+    }
+
+    #[test]
+    fn headings_are_classified_by_the_given_function() {
+        let ws = tempfile::tempdir().unwrap();
+        let mut store = Store::open(ws.path()).unwrap();
+        store.track("notes.md", DOC).unwrap();
+        let v = store
+            .view("notes.md", Channel::Main, markdown_heading)
+            .unwrap();
+        let levels: Vec<_> = v.lines().iter().map(|l| l.heading).collect();
+        assert_eq!(levels, [Some(1), None, None, Some(2), None]);
+    }
+
+    #[test]
+    fn markdown_headings() {
+        assert_eq!(markdown_heading("# A"), Some(1));
+        assert_eq!(markdown_heading("   ###### F"), Some(6));
+        assert_eq!(markdown_heading("##"), Some(2));
+        assert_eq!(markdown_heading("####### seven"), None);
+        assert_eq!(markdown_heading("#hashtag"), None);
+        assert_eq!(markdown_heading("    # code"), None);
+    }
+}
