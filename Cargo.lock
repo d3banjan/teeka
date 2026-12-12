@@ -991,6 +991,7 @@ dependencies = [
 name = "teeka-store"
 version = "0.1.0"
 dependencies = [
+ "jiff",
  "pijul-core",
  "serde_json",
  "teeka-core",
