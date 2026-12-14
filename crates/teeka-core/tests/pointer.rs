@@ -162,15 +162,72 @@ fn rewritten_line_counts_as_changed() {
 }
 
 #[test]
-fn renamed_heading_falls_back_to_first_body_line() {
+fn renamed_heading_is_a_change_inside_its_section() {
     let mut d = Doc::new(TEXT);
     let p = section_at(&d.view(), d.find("## Flood")).unwrap();
     d.rewrite(d.find("## Flood"), "## Flooding");
     let r = resolve(&p, &d.view(), &MoveMap::new(), &opts());
-    assert_eq!(r.anchored_by, Some(AnchoredBy::FirstBody));
+    assert_eq!(r.anchored_by, Some(AnchoredBy::RenamedHeading));
     assert_eq!(r.status, PointerStatus::Changed);
-    assert_eq!(texts(&d, &r.lines)[0], "The river rose two metres.");
-    assert_eq!((r.removed, r.added), (1, 0));
+    assert_eq!(texts(&d, &r.lines)[0], "## Flooding");
+    assert_eq!((r.changed, r.removed, r.added), (1, 0, 0));
+}
+
+/// A rename that changes the level reshapes the section: it now ends at
+/// the next heading of the new level or higher.
+#[test]
+fn renamed_heading_at_a_new_level_ends_the_section_by_that_level() {
+    let mut d = Doc::new(TEXT);
+    let p = section_at(&d.view(), d.find("## Flood")).unwrap();
+    d.rewrite(d.find("## Flood"), "### Flood");
+    let r = resolve(&p, &d.view(), &MoveMap::new(), &opts());
+    assert_eq!(r.anchored_by, Some(AnchoredBy::RenamedHeading));
+    assert_eq!(
+        texts(&d, &r.lines),
+        [
+            "### Flood",
+            "The river rose two metres.",
+            "Crews closed the bridge."
+        ]
+    );
+    // The ### Details subsection is now a sibling, outside the section.
+    assert_eq!((r.changed, r.removed, r.added), (1, 2, 0));
+}
+
+/// A rename puts the new heading where the old one was, under the same
+/// line. If that line is gone too, an older heading that only became
+/// adjacent to the body is not a rename.
+#[test]
+fn older_heading_brought_next_to_the_body_is_not_a_rename() {
+    let mut d = Doc::new("# Report\nIntro.\n## Flood\nThe river rose.\n## Weather");
+    let p = section_at(&d.view(), d.find("## Flood")).unwrap();
+    d.delete(d.find("Intro."));
+    d.delete(d.find("## Flood"));
+    let r = resolve(&p, &d.view(), &MoveMap::new(), &opts());
+    assert_eq!(r.anchored_by, Some(AnchoredBy::FirstBody));
+    assert_eq!(texts(&d, &r.lines), ["The river rose."]);
+}
+
+/// The line above the old heading tells a rename from a deleted heading
+/// that leaves the body under an earlier, empty section's heading.
+#[test]
+fn deleted_heading_under_an_empty_section_is_not_a_rename() {
+    let mut d = Doc::new("# Report\n## Flood\n## Rivers\nThe river rose.\n## Weather");
+    let p = section_at(&d.view(), d.find("## Rivers")).unwrap();
+    d.delete(d.find("## Rivers"));
+    let r = resolve(&p, &d.view(), &MoveMap::new(), &opts());
+    assert_eq!(r.anchored_by, Some(AnchoredBy::FirstBody));
+    assert_eq!(texts(&d, &r.lines), ["The river rose."]);
+    assert_eq!((r.changed, r.removed, r.added), (0, 1, 0));
+
+    // At the top of the document there is no line above to compare with.
+    let mut d = Doc::new("## Rivers\nThe river rose.");
+    let p = section_at(&d.view(), 0).unwrap();
+    d.rewrite(0, "## Floods");
+    let r = resolve(&p, &d.view(), &MoveMap::new(), &opts());
+    assert_eq!(r.anchored_by, Some(AnchoredBy::RenamedHeading));
+    assert_eq!(texts(&d, &r.lines)[0], "## Floods");
+    assert_eq!((r.changed, r.removed, r.added), (1, 0, 0));
 }
 
 #[test]
