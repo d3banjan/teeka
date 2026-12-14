@@ -372,3 +372,78 @@ fn overlapping_blocks_cannot_be_swapped() {
     ));
     assert!(store.proposal(p).unwrap().patches.is_empty());
 }
+
+#[test]
+fn a_reorder_moves_only_the_blocks_out_of_order() {
+    let ws = tempfile::tempdir().unwrap();
+    let mut store = Store::open(ws.path()).unwrap();
+    store.track("report.md", THREE).unwrap();
+    let sections = |r: &Rendered| {
+        [
+            section(r, "## Rivers", "The river rose two metres."),
+            section(r, "## Roads", "Roads closed at noon."),
+            section(r, "## Power", "Most homes have power again."),
+        ]
+    };
+
+    // Power first: rivers and roads are already in order, so one move.
+    let p = store.open_proposal("Power first").unwrap();
+    let r = store.render("report.md", Channel::Proposal(p)).unwrap();
+    let [rivers, roads, power] = sections(&r);
+    let patches = store
+        .stage_reorder(p, "report.md", &[power, rivers, roads])
+        .unwrap();
+    assert_eq!(patches.len(), 2);
+    let after = store.render("report.md", Channel::Proposal(p)).unwrap();
+    assert_eq!(
+        after.text(),
+        "# Report\n## Power\nMost homes have power again.\n## Rivers\nThe river rose two metres.\n## Roads\nRoads closed at noon.\n"
+    );
+    assert_eq!(id(&r, "## Rivers"), id(&after, "## Rivers"));
+    assert_eq!(id(&r, "## Roads"), id(&after, "## Roads"));
+
+    // Reversed: only one block can stay, so two moves.
+    let q = store.open_proposal("Reverse").unwrap();
+    let r = store.render("report.md", Channel::Proposal(q)).unwrap();
+    let [rivers, roads, power] = sections(&r);
+    let patches = store
+        .stage_reorder(q, "report.md", &[power, roads, rivers])
+        .unwrap();
+    assert_eq!(patches.len(), 4);
+    assert_eq!(
+        store
+            .render("report.md", Channel::Proposal(q))
+            .unwrap()
+            .text(),
+        "# Report\n## Power\nMost homes have power again.\n## Roads\nRoads closed at noon.\n## Rivers\nThe river rose two metres.\n"
+    );
+
+    // Already in order: nothing to record.
+    let o = store.open_proposal("No change").unwrap();
+    let r = store.render("report.md", Channel::Proposal(o)).unwrap();
+    assert!(
+        store
+            .stage_reorder(o, "report.md", &sections(&r))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_reorder_with_overlapping_blocks_is_refused() {
+    let ws = tempfile::tempdir().unwrap();
+    let mut store = Store::open(ws.path()).unwrap();
+    store.track("report.md", THREE).unwrap();
+    let p = store.open_proposal("Reorder").unwrap();
+    let r = store.render("report.md", Channel::Proposal(p)).unwrap();
+    let blocks = [
+        section(&r, "## Power", "Most homes have power again."),
+        section(&r, "## Rivers", "## Roads"),
+        section(&r, "## Roads", "Roads closed at noon."),
+    ];
+    assert!(matches!(
+        store.stage_reorder(p, "report.md", &blocks),
+        Err(teeka_store::Error::BadBlock(_))
+    ));
+    assert!(store.proposal(p).unwrap().patches.is_empty());
+}

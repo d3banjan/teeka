@@ -747,6 +747,81 @@ impl Store {
         Ok(patches)
     }
 
+    /// Put `blocks` of `path` on proposal `p` in the order given, with as
+    /// few moves as possible: the longest run of blocks already in that
+    /// order stays, and every other block moves to just after the block
+    /// that should precede it (the first one, to just before the first
+    /// block that stays). Lines outside the blocks do not move, so a block
+    /// that moves goes right after its predecessor's last line, ahead of
+    /// any such lines that followed the predecessor. Blocks that stay keep
+    /// their IDs. Returns the
+    /// patches, two per move; none if the blocks are already in order.
+    ///
+    /// The blocks are checked before anything is recorded, so a refused
+    /// reorder leaves the proposal as it was.
+    pub fn stage_reorder(
+        &mut self,
+        p: ProposalId,
+        path: &str,
+        blocks: &[RangeInclusive<LineId>],
+    ) -> Result<Vec<Hash>> {
+        let at = Channel::Proposal(p);
+        let r = self.render(path, at)?;
+        let spans = blocks
+            .iter()
+            .map(|b| locate(&r, b))
+            .collect::<Result<Vec<_>>>()?;
+        let mut sorted: Vec<_> = spans.iter().zip(blocks).collect();
+        sorted.sort_by_key(|(span, _)| span.0);
+        for pair in sorted.windows(2) {
+            let ((x, a), (y, b)) = (pair[0], pair[1]);
+            if x.1 >= y.0 {
+                return Err(Error::BadBlock(format!(
+                    "{}..={} overlaps {}..={}",
+                    a.start(),
+                    a.end(),
+                    b.start(),
+                    b.end()
+                )));
+            }
+        }
+        let stays = increasing_run(&spans.iter().map(|s| s.0).collect::<Vec<_>>());
+        let Some(&first_stay) = stays.iter().next() else {
+            return Ok(Vec::new());
+        };
+
+        let mut current = blocks.to_vec();
+        let mut patches = Vec::new();
+        for k in (0..blocks.len()).filter(|k| !stays.contains(k)) {
+            let r = self.render(path, at)?;
+            let (first, last) = locate(&r, &current[k])?;
+            let before = if k == 0 {
+                Some(current[first_stay].start().clone())
+            } else {
+                let (_, pred_last) = locate(&r, &current[k - 1])?;
+                r.lines.get(pred_last + 1).map(|(id, _)| id.clone())
+            };
+            let dest = before
+                .as_ref()
+                .and_then(pos_in(&r))
+                .unwrap_or(r.lines.len());
+            // Already in place, behind blocks that moved before it.
+            if (first..=last + 1).contains(&dest) {
+                continue;
+            }
+            patches.extend(self.stage_move(p, path, current[k].clone(), before.as_ref())?);
+            // The block's lines are new lines now, just before `before`.
+            let r = self.render(path, at)?;
+            let end = before
+                .as_ref()
+                .and_then(pos_in(&r))
+                .unwrap_or(r.lines.len());
+            let start = end - (last + 1 - first);
+            current[k] = r.lines[start].0.clone()..=r.lines[end - 1].0.clone();
+        }
+        Ok(patches)
+    }
+
     /// Approve proposal `p`: apply its patches to `main` in order, log
     /// them, and close the proposal. There is no merging yet: if a patch
     /// approved since the proposal was opened touched any file the proposal
@@ -1382,6 +1457,34 @@ fn locate(r: &Rendered, block: &RangeInclusive<LineId>) -> Result<(usize, usize)
             block.end()
         ))),
     }
+}
+
+/// The index of `id` among the live lines of `r`.
+fn pos_in(r: &Rendered) -> impl Fn(&LineId) -> Option<usize> + '_ {
+    |id| r.lines.iter().position(|(l, _)| l == id)
+}
+
+/// Indices of a longest strictly increasing subsequence of `xs`; of
+/// several, the one that ends earliest.
+fn increasing_run(xs: &[usize]) -> std::collections::BTreeSet<usize> {
+    let n = xs.len();
+    let mut len = vec![1; n];
+    let mut prev = vec![None; n];
+    for i in 0..n {
+        for j in 0..i {
+            if xs[j] < xs[i] && len[j] + 1 > len[i] {
+                len[i] = len[j] + 1;
+                prev[i] = Some(j);
+            }
+        }
+    }
+    let mut run = std::collections::BTreeSet::new();
+    let mut at = (0..n).rev().max_by_key(|&i| len[i]);
+    while let Some(i) = at {
+        run.insert(i);
+        at = prev[i];
+    }
+    run
 }
 
 /// What a document's lines have been: every ID it ever had, and where
