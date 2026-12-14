@@ -25,7 +25,8 @@ Two library crates exist so far.
     carry in their `teeka` metadata. Pijul records a move as delete plus
     insert, so without it a moved section looks deleted.
   - `resolve` returns `unchanged`, `moved`, `changed` or `orphaned`, with
-    counts of lines removed from and added to the section.
+    counts of lines changed in place, removed from and added to the section.
+    A rewritten line counts once as changed, not as removed plus added.
   - `check_ref` checks a ref (section plus source span) and returns the CLI's
     flag reasons, `tombstoned` and `source-changed`.
 - `anchor`: W3C `TextQuoteSelector` and `TextPositionSelector` over frozen
