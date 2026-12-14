@@ -48,6 +48,8 @@ pub enum Error {
     UnderAFile(String),
     #[error("{0} is a folder, so no file can be added in its place")]
     AFolder(String),
+    #[error("{} is a symlink; the store stays inside the workspace", .0.display())]
+    Symlink(PathBuf),
     #[error("{0} is not tracked")]
     NotTracked(String),
     #[error("the log names patch {} but its change file is not here (yet)", .0.to_base32())]
@@ -240,6 +242,22 @@ impl Store {
     pub fn open(root: impl AsRef<Path>) -> Result<Store> {
         let root = root.as_ref().to_path_buf();
         let dir = root.join(STORE_DIR);
+        // A symlink here could send the store's writes anywhere.
+        for part in [
+            "",
+            "pristine",
+            "changes",
+            "proposals",
+            "sidecars",
+            "log",
+            "cache",
+            "imports",
+        ] {
+            not_a_symlink(&match part {
+                "" => dir.clone(),
+                _ => dir.join(part),
+            })?;
+        }
         let pristine_dir = dir.join("pristine");
         let changes_dir = dir.join("changes");
         std::fs::create_dir_all(&pristine_dir)?;
@@ -429,6 +447,8 @@ impl Store {
     /// the approved state. Returns the patch hash.
     pub fn track(&mut self, path: &str, text: &str) -> Result<Hash> {
         check_path(path)?;
+        // Checked before anything is recorded, so a refusal changes nothing.
+        self.check_sidecar_path(path)?;
         let txn = self.txn()?;
         if pijul_core::fs::find_inode(&*txn.read(), path).is_ok() {
             return Err(Error::AlreadyTracked(path.into()));
@@ -553,7 +573,18 @@ impl Store {
             .ok_or_else(|| Error::BadSidecar(path.into()))
     }
 
+    /// Refuse a sidecar path that runs through a symlink.
+    fn check_sidecar_path(&self, path: &str) -> Result<()> {
+        let mut at = self.root.join(STORE_DIR).join("sidecars");
+        for part in path.split('/') {
+            at.push(part);
+            not_a_symlink(&at)?;
+        }
+        Ok(())
+    }
+
     fn write_sidecar(&self, path: &str, bytes: &[u8]) -> Result<()> {
+        self.check_sidecar_path(path)?;
         let file = self.sidecar_path(path);
         if let Some(dir) = file.parent() {
             std::fs::create_dir_all(dir)?;
@@ -1819,6 +1850,14 @@ fn write_durably(path: &Path, bytes: &[u8]) -> Result<()> {
         std::fs::File::open(dir)?.sync_all()?;
     }
     Ok(())
+}
+
+/// Refuse `path` if it is a symlink; a missing path is fine.
+fn not_a_symlink(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(Error::Symlink(path.to_path_buf())),
+        _ => Ok(()),
+    }
 }
 
 /// A document path is relative to the workspace root, `/`-separated, and
