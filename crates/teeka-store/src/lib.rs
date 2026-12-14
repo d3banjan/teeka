@@ -608,7 +608,8 @@ impl Store {
     /// A file without a final newline gains one when the block holds its
     /// last line. When the block goes to the end, the old last line gains
     /// a newline, which rewrites it (it gets a new ID), and the file still
-    /// ends without one.
+    /// ends without one, unless the block's last line is empty: an empty
+    /// line can only end a file with a newline after it.
     pub fn stage_move(
         &mut self,
         p: ProposalId,
@@ -643,7 +644,9 @@ impl Store {
         // any edit that adds one), and the block ends the file without.
         let holds_last = last + 1 == r.lines.len();
         let out_newline = r.final_newline || holds_last || dest == r.lines.len();
-        let in_newline = r.final_newline || holds_last;
+        // An empty line can only end the file with a newline after it.
+        let ends_empty = texts[last].is_empty() && dest == r.lines.len();
+        let in_newline = r.final_newline || holds_last || ends_empty;
         let without: Vec<&str> = [&texts[..first], &texts[last + 1..]].concat();
         let insert_at = if dest > last {
             dest - (last + 1 - first)
