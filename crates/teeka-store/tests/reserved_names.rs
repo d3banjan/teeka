@@ -1,0 +1,29 @@
+//! Names starting with `.teeka` are the store's own, in any letter case:
+//! on a case-insensitive file system `.Teeka` is the same directory.
+
+use teeka_store::{Error, Store};
+
+#[test]
+fn the_store_s_own_name_is_refused_in_any_case() {
+    let ws = tempfile::tempdir().unwrap();
+    let mut store = Store::open(ws.path()).unwrap();
+    // `TEEKA~1` is the short name Windows may give `.teeka`, and macOS
+    // (HFS+) ignores code points such as U+200C when it compares names.
+    for path in [
+        ".teeka/x.md",
+        ".Teeka/x.md",
+        "a/.TEEKA-new.x.md",
+        "TEEKA~1/x.md",
+        "teeka~12",
+        ".tee\u{200c}ka/x.md",
+        "\u{feff}.teeka/x.md",
+    ] {
+        assert!(
+            matches!(store.track(path, "x\n"), Err(Error::BadPath(_))),
+            "{path:?}"
+        );
+    }
+    for path in ["teeka/x.md", "teeka~notes.md", "my.teeka.md"] {
+        store.track(path, "x\n").unwrap();
+    }
+}

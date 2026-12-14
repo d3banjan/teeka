@@ -350,15 +350,11 @@ impl std::str::FromStr for Action {
 /// and not in the store's own directory.
 fn check_into(into: &Path) -> Result<(), String> {
     // The store's own rule, so a plan never names a destination that
-    // apply would refuse for every copy; and `.teeka` in any case, which
-    // is the store's own directory on a case-insensitive file system.
-    let ok = into.to_str().is_some_and(|s| {
-        teeka_store::check_path(s).is_ok()
-            && !s
-                .split('/')
-                .any(|c| c.to_ascii_lowercase().starts_with(".teeka"))
-    });
-    if ok {
+    // apply would refuse for every copy.
+    if into
+        .to_str()
+        .is_some_and(|s| teeka_store::check_path(s).is_ok())
+    {
         Ok(())
     } else {
         Err(format!(

@@ -1824,22 +1824,43 @@ fn write_durably(path: &Path, bytes: &[u8]) -> Result<()> {
 /// A document path is relative to the workspace root, `/`-separated, and
 /// every component is a plain name: the store joins it under `.teeka/`, so
 /// `..`, `.`, empty components, absolute paths and Windows drive prefixes
-/// (any `:` or `\`) could reach other files. Names starting with `.teeka`
-/// are reserved: `.teeka/` holds the store, and its temporary files are
-/// named `.teeka-tmp.*`.
+/// (any `:` or `\`) could reach other files. Names starting with `.teeka`,
+/// in any letter case, are reserved: `.teeka/` holds the store (and
+/// `.Teeka` is the same directory on a case-insensitive file system), and
+/// its temporary files are named `.teeka-tmp.*`. So are other names a
+/// system may give the same directory: `TEEKA~1`, the short name Windows
+/// may give `.teeka`, and `.teeka` with code points macOS (HFS+) ignores.
 pub fn check_path(path: &str) -> Result<()> {
     let plain = |c: &str| {
-        !c.is_empty()
-            && c != "."
-            && c != ".."
-            && !c.contains(['\\', ':'])
-            && !c.starts_with(".teeka")
+        !c.is_empty() && c != "." && c != ".." && !c.contains(['\\', ':']) && !reserved(c)
     };
     if path.split('/').all(plain) {
         Ok(())
     } else {
         Err(Error::BadPath(path.into()))
     }
+}
+
+/// Whether `name` is, or names on some system, one of the store's own:
+/// it starts with `.teeka` in any letter case once the code points macOS
+/// (HFS+) ignores are left out, or it is `TEEKA~<n>`, the short name
+/// Windows may give `.teeka`.
+fn reserved(name: &str) -> bool {
+    let seen: String = name
+        .chars()
+        .filter(|c| {
+            !matches!(
+                c,
+                '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}'
+            )
+        })
+        .collect::<String>()
+        .to_lowercase();
+    let stem = seen.split('.').next().unwrap_or(&seen);
+    seen.starts_with(".teeka")
+        || stem
+            .strip_prefix("teeka~")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// [`Store::file_key`] inside a transaction that is already open.
