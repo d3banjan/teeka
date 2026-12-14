@@ -18,7 +18,7 @@ use pijul_core::vertex_buffer::VertexBuffer;
 use pijul_core::working_copy::memory::Memory;
 use pijul_core::{
     Algorithm, ArcTxn, ChangeId, ChannelRef, DEFAULT_SEPARATOR, GraphTxnT, Hash, MutTxnT,
-    MutTxnTExt, RecordBuilder, TreeTxnT, TxnT, Vertex,
+    MutTxnTExt, RecordBuilder, TreeTxnT, TxnT, TxnTExt, Vertex,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -42,6 +42,12 @@ pub enum Error {
     BadPath(String),
     #[error("{0} is already tracked")]
     AlreadyTracked(String),
+    #[error("{0} is already added by another open proposal")]
+    AddedOnAnotherProposal(String),
+    #[error("{0} is a file, so nothing can be added under it")]
+    UnderAFile(String),
+    #[error("{0} is a folder, so no file can be added in its place")]
+    AFolder(String),
     #[error("{0} is not tracked")]
     NotTracked(String),
     #[error("the log names patch {} but its change file is not here (yet)", .0.to_base32())]
@@ -354,28 +360,35 @@ impl Store {
         let txn = self.txn()?;
         let main = open_channel(&txn, Channel::Main)?;
         self.apply_all(&txn, &main, &log)?;
-        // Applying patches fills the graph but not the tree of tracked
-        // paths; outputting `main` into a throwaway working copy does.
-        pijul_core::output::output_repository_no_pending(
-            &Memory::new(),
-            &self.changes,
-            &txn,
-            &main,
-            "",
-            false,
-            None,
-            1,
-            0,
-        )
-        .map_err(pijul)?;
-        drop(main);
+        let mut channels = Vec::new();
         for p in self.proposals()? {
             let channel = txn
                 .write()
                 .open_or_create_channel(&SmallString::from_str(&Channel::Proposal(p).name()))
                 .map_err(pijul)?;
             self.apply_all(&txn, &channel, &self.expected(&log, p)?)?;
+            channels.push(channel);
         }
+        // Applying patches fills the graph but not the tree of tracked
+        // paths; outputting a channel into a throwaway working copy does,
+        // but it also drops every path that channel lacks. So output each
+        // proposal and note the files it binds, output `main` last, and put
+        // back the files only proposals have.
+        let mut only_proposals = BTreeMap::new();
+        for channel in &channels {
+            output_tree(&self.changes, &txn, channel)?;
+            only_proposals.extend(tree_files(&txn)?);
+        }
+        output_tree(&self.changes, &txn, &main)?;
+        for path in tree_files(&txn)?.keys() {
+            only_proposals.remove(path);
+        }
+        for (path, position) in only_proposals {
+            let mut t = txn.write();
+            let inode = t.add_file(&path, 0).map_err(pijul)?;
+            pijul_core::pristine::put_inodes_with_rev(&mut *t, &inode, &position).map_err(pijul)?;
+        }
+        drop(main);
         txn.commit().map_err(pijul)?;
         Ok(())
     }
@@ -477,7 +490,20 @@ impl Store {
     /// approved text. Every command runs this first.
     pub fn check(&self, path: &str) -> Result<HashCheck> {
         check_path(path)?;
-        let expected = self.read_sidecar(path)?;
+        let expected = match self.read_sidecar(path) {
+            Ok(hash) => hash,
+            // A file approved but not yet written has no sidecar: missing
+            // until teeka writes it, and not teeka's if something else did.
+            Err(Error::NotTracked(_)) => {
+                self.render(path, Channel::Main)?;
+                return Ok(if self.root.join(path).exists() {
+                    HashCheck::External
+                } else {
+                    HashCheck::Missing
+                });
+            }
+            Err(e) => return Err(e),
+        };
         let bytes = match std::fs::read(self.root.join(path)) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashCheck::Missing),
@@ -592,6 +618,78 @@ impl Store {
         self.write_proposal(&proposal)?;
         txn.commit().map_err(pijul)?;
         Ok(Some(hash))
+    }
+
+    /// Add `path`, a file the store does not track, with `text` on proposal
+    /// `p`. It reaches `main` when the proposal is approved; until then,
+    /// only the proposal has it. Returns the patch hash.
+    pub fn stage_new(&mut self, p: ProposalId, path: &str, text: &str) -> Result<Hash> {
+        let hashes = self.stage_new_files(p, &[(path, text)])?;
+        Ok(hashes[0])
+    }
+
+    /// [`Store::stage_new`] for many files at once, all or none: if one
+    /// cannot be added, the proposal is left as it was. One patch per
+    /// file, in order; the proposal file is written once, and what the
+    /// workspace holds is read once.
+    pub fn stage_new_files(&mut self, p: ProposalId, files: &[(&str, &str)]) -> Result<Vec<Hash>> {
+        for (path, _) in files {
+            check_path(path)?;
+        }
+        let mut proposal = self.proposal(p)?;
+        let at = Channel::Proposal(p);
+        let txn = self.txn()?;
+        // What `main` and this proposal hold, and what the other open
+        // proposals add, read once; each staged file joins `alive`.
+        let here = [open_channel(&txn, Channel::Main)?, open_channel(&txn, at)?];
+        let mut alive = self.files_alive_on(&txn, &here)?;
+        let mut others = Vec::new();
+        for q in self.proposals()? {
+            if Channel::Proposal(q) != at {
+                others.push(open_channel(&txn, Channel::Proposal(q))?);
+            }
+        }
+        let theirs = self.files_alive_on(&txn, &others)?;
+        let mut hashes = Vec::new();
+        for (path, text) in files {
+            if pijul_core::fs::find_inode(&*txn.read(), path).is_ok() {
+                // The tree of paths is shared, so a path another open
+                // proposal adds is in it too, though not on `main` or this
+                // proposal. A folder is in it as well.
+                let inside = format!("{path}/");
+                let all = || alive.iter().chain(&theirs);
+                return Err(if alive.iter().any(|f| f == path) {
+                    Error::AlreadyTracked(path.to_string())
+                } else if all().any(|f| f.starts_with(&inside)) {
+                    Error::AFolder(path.to_string())
+                } else {
+                    Error::AddedOnAnotherProposal(path.to_string())
+                });
+            }
+            check_new_parents(&alive, &theirs, path)?;
+            txn.write().add_file(path, 0).map_err(pijul)?;
+            let channel = open_channel(&txn, at)?;
+            hashes.push(self.record(
+                &txn,
+                &channel,
+                path,
+                text,
+                Meta {
+                    message: &proposal.intent,
+                    kind: "new",
+                    commit: Some(p),
+                    removes: &[],
+                    moves: None,
+                },
+            )?);
+            alive.push(path.to_string());
+        }
+        // Nothing is kept until here: a failure above drops the
+        // transaction, and the change files it wrote are never named.
+        proposal.patches.extend(&hashes);
+        self.write_proposal(&proposal)?;
+        txn.commit().map_err(pijul)?;
+        Ok(hashes)
     }
 
     /// Move the lines `block` (first to last, inclusive) of `path` on
@@ -868,7 +966,35 @@ impl Store {
         // Closing the proposal file is the denial; a channel left behind
         // by a crash is dropped on the next open.
         std::fs::remove_file(self.proposal_path(p))?;
+        self.untrack_orphans(&txn, &[p])?;
         txn.commit().map_err(pijul)?;
+        Ok(())
+    }
+
+    /// Take out of the shared tree of paths every file that no channel
+    /// has any more: files only a denied proposal added. Channels in
+    /// `closed` count as gone.
+    fn untrack_orphans(&self, txn: &ArcTxn<Txn>, closed: &[ProposalId]) -> Result<()> {
+        let mut channels = vec![open_channel(txn, Channel::Main)?];
+        for p in self.proposals()? {
+            if !closed.contains(&p) {
+                channels.push(open_channel(txn, Channel::Proposal(p))?);
+            }
+        }
+        let alive: HashSet<String> = self.files_alive_on(txn, &channels)?.into_iter().collect();
+        let mut orphans = Vec::new();
+        {
+            let t = txn.read();
+            for entry in pijul_core::fs::iter_working_copy(&*t, pijul_core::Inode::ROOT) {
+                let (_, path, is_dir) = entry.map_err(pijul)?;
+                if !is_dir && !alive.contains(&path) {
+                    orphans.push(path);
+                }
+            }
+        }
+        for path in orphans {
+            pijul_core::fs::remove_file(&mut *txn.write(), &path).map_err(pijul)?;
+        }
         Ok(())
     }
 
@@ -879,6 +1005,17 @@ impl Store {
         for &hash in patches {
             let change = self.changes.get_change(&hash)?;
             for hunk in &change.changes {
+                // A new file's name and inode atoms point at its parent
+                // directory, which other patches may add files to as well:
+                // key it by its own inode, which exists even if it is empty.
+                if let Hunk::FileAdd {
+                    add_inode: Atom::NewVertex(v),
+                    ..
+                } = hunk
+                {
+                    files.insert((hash, v.start));
+                    continue;
+                }
                 for atom in hunk.iter() {
                     let inode = match atom {
                         Atom::NewVertex(v) => v.inode,
@@ -896,6 +1033,34 @@ impl Store {
             .drop_channel(&SmallString::from_str(&Channel::Proposal(p).name()))
             .map_err(pijul)?;
         Ok(())
+    }
+
+    /// The files in the shared tree of paths that are alive on any of
+    /// `channels`, sorted.
+    fn files_alive_on(
+        &self,
+        txn: &ArcTxn<Txn>,
+        channels: &[ChannelRef<Txn>],
+    ) -> Result<Vec<String>> {
+        let t = txn.read();
+        let mut paths = Vec::new();
+        for entry in pijul_core::fs::iter_working_copy(&*t, pijul_core::Inode::ROOT) {
+            let (inode, path, is_dir) = entry.map_err(pijul)?;
+            if is_dir {
+                continue;
+            }
+            let Some(v) = t.get_inodes(&inode, None).map_err(pijul)? else {
+                continue;
+            };
+            for c in channels {
+                if t.is_alive(&*c.read(), &v.inode_vertex()).map_err(pijul)? {
+                    paths.push(path);
+                    break;
+                }
+            }
+        }
+        paths.sort();
+        Ok(paths)
     }
 
     /// The open proposal `p`.
@@ -1017,9 +1182,19 @@ impl Store {
             let t = txn.read();
             let inode = pijul_core::fs::find_inode(&*t, path)
                 .map_err(|_| Error::NotTracked(path.into()))?;
-            *t.get_inodes(&inode, None)
+            let v0 = *t
+                .get_inodes(&inode, None)
                 .map_err(pijul)?
-                .ok_or_else(|| Error::NotTracked(path.into()))?
+                .ok_or_else(|| Error::NotTracked(path.into()))?;
+            // The tree of paths is shared by all channels; a file only a
+            // proposal added is not on the others.
+            if !t
+                .is_alive(&*channel.read(), &v0.inode_vertex())
+                .map_err(pijul)?
+            {
+                return Err(Error::NotTracked(path.into()));
+            }
+            v0
         };
         let mut out = Collect {
             txn,
@@ -1561,6 +1736,40 @@ pub fn markdown_heading(line: &str) -> Option<u8> {
         .then_some(level as u8)
 }
 
+/// Refuse a new `path` under a tracked file, or in a directory (the
+/// workspace root included) that only another open proposal has
+/// created: both proposals would create it, and pijul keeps only one
+/// of the two, so a rebuild would lose the other's files. Once that
+/// proposal is approved, the directory is on `main` and can be shared.
+fn check_new_parents(alive: &[String], theirs: &[String], path: &str) -> Result<()> {
+    let has = |files: &[String], dir: &str| match dir {
+        "" => !files.is_empty(),
+        _ => files.iter().any(|f| f.starts_with(&format!("{dir}/"))),
+    };
+    let mut dir = String::new();
+    let mut parts = path.split('/').peekable();
+    loop {
+        if has(theirs, &dir) && !has(alive, &dir) {
+            return Err(Error::AddedOnAnotherProposal(match dir.as_str() {
+                "" => "the workspace root".into(),
+                _ => dir,
+            }));
+        }
+        let Some(part) = parts.next() else { break };
+        if parts.peek().is_none() {
+            break;
+        }
+        if !dir.is_empty() {
+            dir.push('/');
+        }
+        dir.push_str(part);
+        if alive.contains(&dir) || theirs.contains(&dir) {
+            return Err(Error::UnderAFile(dir));
+        }
+    }
+    Ok(())
+}
+
 /// Replace `path` with `bytes` so that a crash or power loss leaves either
 /// the old file or the new one: write a temporary file beside it, flush it
 /// to disk, rename it into place, then flush the directory entry. Names
@@ -1682,4 +1891,38 @@ impl VertexBuffer for Collect<'_> {
         }
         Ok(())
     }
+}
+
+/// Bring the shared tree of paths in line with `channel` by outputting it
+/// into a throwaway working copy.
+fn output_tree(changes: &FileSystem, txn: &ArcTxn<Txn>, channel: &ChannelRef<Txn>) -> Result<()> {
+    pijul_core::output::output_repository_no_pending(
+        &Memory::new(),
+        changes,
+        txn,
+        channel,
+        "",
+        false,
+        None,
+        1,
+        0,
+    )
+    .map_err(pijul)?;
+    Ok(())
+}
+
+/// Every file in the shared tree of paths, with the vertex it stands for.
+fn tree_files(txn: &ArcTxn<Txn>) -> Result<BTreeMap<String, Position<ChangeId>>> {
+    let t = txn.read();
+    let mut files = BTreeMap::new();
+    for entry in pijul_core::fs::iter_working_copy(&*t, pijul_core::Inode::ROOT) {
+        let (inode, path, is_dir) = entry.map_err(pijul)?;
+        if is_dir {
+            continue;
+        }
+        if let Some(v) = t.get_inodes(&inode, None).map_err(pijul)? {
+            files.insert(path, *v);
+        }
+    }
+    Ok(files)
 }

@@ -88,6 +88,7 @@ impl Store {
     // Proposals
     pub fn open_proposal(&mut self, intent: &str) -> Result<ProposalId>;
     pub fn stage_text(&mut self, p: ProposalId, path: &str, new_text: &str) -> Result<Hash>;
+    pub fn stage_new(&mut self, p: ProposalId, path: &str, text: &str) -> Result<Hash>;
     pub fn stage_move(&mut self, p: ProposalId, path: &str,
                       block: RangeInclusive<LineId>, before: Option<&LineId>) -> Result<[Hash; 2]>;
     pub fn stage_swap(&mut self, p: ProposalId, path: &str,
@@ -114,6 +115,10 @@ impl Store {
   working copy holding just the one document (one file at a time). The CLI
   writes files and flips the read-only bit.
 - `LineId.change` in core is a `String`; the store uses pijul's base32 hash.
+- pijul's tree of tracked paths is shared by all channels, so a file that
+  only a proposal added is in the tree but not alive on `main`: `render`
+  checks the file's vertex is alive on the channel, a deny takes such files
+  out of the tree, and a rebuild outputs each proposal to put them back.
 
 ## Recording
 
