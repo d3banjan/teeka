@@ -57,7 +57,8 @@ Two library crates exist so far.
   moves; `stage_reorder` puts blocks in a given order, moving only those
   outside the longest run already in order. `view(..).moves()` collects
   the maps, so `resolve` reports a moved section as `moved`.
-- Merge rules come next; the design and build order are in
+- `teeka import` comes next ([docs/import.md](docs/import.md)); the
+  design and build order are in
   [docs/teeka-store-spec.md](docs/teeka-store-spec.md).
 
 ### How quote re-anchoring works
