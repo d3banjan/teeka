@@ -1803,7 +1803,14 @@ fn write_durably(path: &Path, bytes: &[u8]) -> Result<()> {
         .file_name()
         .map(|n| n.to_string_lossy())
         .unwrap_or_default();
-    let tmp = path.with_file_name(format!(".teeka-tmp.{name}"));
+    // A name too long to take the prefix (most file systems allow 255
+    // bytes) is replaced by its hash.
+    let tmp = if name.len() + ".teeka-tmp.".len() > 255 {
+        let hash = blake3::hash(name.as_bytes()).to_hex();
+        path.with_file_name(format!(".teeka-tmp.{}", &hash.as_str()[..32]))
+    } else {
+        path.with_file_name(format!(".teeka-tmp.{name}"))
+    };
     let mut file = std::fs::File::create(&tmp)?;
     file.write_all(bytes)?;
     file.sync_all()?;
