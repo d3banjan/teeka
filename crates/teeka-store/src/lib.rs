@@ -18,7 +18,7 @@ use pijul_core::vertex_buffer::VertexBuffer;
 use pijul_core::working_copy::memory::Memory;
 use pijul_core::{
     Algorithm, ArcTxn, ChangeId, ChannelRef, DEFAULT_SEPARATOR, GraphTxnT, Hash, MutTxnT,
-    MutTxnTExt, RecordBuilder, TreeTxnT, Vertex,
+    MutTxnTExt, RecordBuilder, TreeTxnT, TxnT, Vertex,
 };
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -47,6 +47,8 @@ pub enum Error {
     NoIntent,
     #[error("no open proposal {0}")]
     NoProposal(ProposalId),
+    #[error("main moved since {0} was opened; merging is not supported yet")]
+    NeedsMerge(ProposalId),
     #[error("unreadable proposal file for {0}")]
     BadProposal(ProposalId),
     #[error("unreadable proposal counter: {0:?}")]
@@ -212,10 +214,24 @@ impl Store {
             pristine,
             changes,
         };
+        store.close_approved()?;
         if !store.in_step_with_log()? {
             store.rebuild()?;
         }
         Ok(store)
+    }
+
+    /// Close any proposal whose staged patches are all in the log: an
+    /// approve that stopped before it removed the proposal file.
+    fn close_approved(&self) -> Result<()> {
+        let log: HashSet<Hash> = self.log()?.into_iter().collect();
+        for p in self.proposals()? {
+            let proposal = self.proposal(p)?;
+            if !proposal.patches.is_empty() && proposal.patches.iter().all(|h| log.contains(h)) {
+                std::fs::remove_file(self.proposal_path(p))?;
+            }
+        }
+        Ok(())
     }
 
     /// Whether `main` in the pristine holds exactly the patches in `log`:
@@ -406,6 +422,53 @@ impl Store {
         proposal.patches.push(hash);
         self.write_proposal(&proposal)?;
         Ok(Some(hash))
+    }
+
+    /// Approve proposal `p`: apply its patches to `main` in order, log
+    /// them, and close the proposal. Only a fast-forward for now: if `main`
+    /// moved since the proposal was opened, this fails with
+    /// [`Error::NeedsMerge`] and changes nothing.
+    ///
+    /// The log is written before the pristine commits, and the proposal is
+    /// closed last. A crash before the commit leaves the log ahead, which
+    /// the next open rebuilds; a crash before the close leaves a proposal
+    /// whose patches are all logged, which the next open closes.
+    pub fn approve(&mut self, p: ProposalId) -> Result<Vec<Hash>> {
+        let proposal = self.proposal(p)?;
+        if self.log()?.len() != proposal.base {
+            return Err(Error::NeedsMerge(p));
+        }
+        let txn = self.txn()?;
+        let main = open_channel(&txn, Channel::Main)?;
+        for hash in &proposal.patches {
+            txn.write()
+                .apply_change(&self.changes, &mut *main.write(), hash)
+                .map_err(pijul)?;
+        }
+        drop(main);
+        self.drop_proposal_channel(&txn, p)?;
+        self.append_log(&proposal.patches)?;
+        txn.commit().map_err(pijul)?;
+        std::fs::remove_file(self.proposal_path(p))?;
+        Ok(proposal.patches)
+    }
+
+    /// Deny proposal `p`: drop its channel and close it. Its change files
+    /// stay in the change store until they are pruned.
+    pub fn deny(&mut self, p: ProposalId) -> Result<()> {
+        self.proposal(p)?;
+        let txn = self.txn()?;
+        self.drop_proposal_channel(&txn, p)?;
+        txn.commit().map_err(pijul)?;
+        std::fs::remove_file(self.proposal_path(p))?;
+        Ok(())
+    }
+
+    fn drop_proposal_channel(&self, txn: &ArcTxn<Txn>, p: ProposalId) -> Result<()> {
+        txn.write()
+            .drop_channel(&SmallString::from_str(&Channel::Proposal(p).name()))
+            .map_err(pijul)?;
+        Ok(())
     }
 
     /// The open proposal `p`.
@@ -772,10 +835,18 @@ fn write_durably(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Open the channel for `at`. `main` is created on first use; a proposal's
+/// channel only exists while the proposal is open.
 fn open_channel(txn: &ArcTxn<Txn>, at: Channel) -> Result<ChannelRef<Txn>> {
-    txn.write()
-        .open_or_create_channel(&SmallString::from_str(&at.name()))
-        .map_err(pijul)
+    let name = SmallString::from_str(&at.name());
+    match at {
+        Channel::Main => txn.write().open_or_create_channel(&name).map_err(pijul),
+        Channel::Proposal(p) => txn
+            .read()
+            .load_channel(name)
+            .map_err(pijul)?
+            .ok_or(Error::NoProposal(p)),
+    }
 }
 
 /// Collects each live vertex of a file, split into lines.

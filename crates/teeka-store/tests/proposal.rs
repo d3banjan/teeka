@@ -120,3 +120,96 @@ fn proposals_get_distinct_ids() {
         DOC
     );
 }
+
+#[test]
+fn approving_moves_the_patches_onto_main_and_the_log() {
+    let (ws, mut store) = store_with_doc();
+    let p = store.open_proposal("Fix the second line").unwrap();
+    let edited = "# Notes\nfirst\nsecond, fixed\n";
+    let a = store.stage_text(p, "notes.md", edited).unwrap().unwrap();
+    let staged = store.render("notes.md", Channel::Proposal(p)).unwrap();
+
+    assert_eq!(store.approve(p).unwrap(), [a]);
+    // Same text and the same line IDs as on the proposal.
+    assert_eq!(store.render("notes.md", Channel::Main).unwrap(), staged);
+    assert_eq!(store.log().unwrap().last(), Some(&a));
+    // The proposal is closed.
+    assert!(store.proposals().unwrap().is_empty());
+    assert!(matches!(store.proposal(p), Err(Error::NoProposal(_))));
+    assert!(matches!(
+        store.render("notes.md", Channel::Proposal(p)),
+        Err(Error::NoProposal(_))
+    ));
+    drop(store);
+    let store = Store::open(ws.path()).unwrap();
+    assert_eq!(store.render("notes.md", Channel::Main).unwrap(), staged);
+}
+
+#[test]
+fn approving_after_main_moved_needs_a_merge() {
+    let (_ws, mut store) = store_with_doc();
+    let p = store.open_proposal("Fix the second line").unwrap();
+    store
+        .stage_text(p, "notes.md", "# Notes\nfirst\nsecond, fixed\n")
+        .unwrap();
+    store
+        .record_external("notes.md", "# Notes\nfirst, edited outside\nsecond\n")
+        .unwrap();
+    let main = store.render("notes.md", Channel::Main).unwrap();
+
+    assert!(matches!(store.approve(p), Err(Error::NeedsMerge(_))));
+    // Nothing changed: main as it was, the proposal still open.
+    assert_eq!(store.render("notes.md", Channel::Main).unwrap(), main);
+    assert_eq!(store.proposals().unwrap(), [p]);
+}
+
+#[test]
+fn denying_drops_the_proposal_and_leaves_main_alone() {
+    let (ws, mut store) = store_with_doc();
+    let p = store.open_proposal("Not wanted").unwrap();
+    let hash = store
+        .stage_text(p, "notes.md", "# Notes\n")
+        .unwrap()
+        .unwrap();
+    store.deny(p).unwrap();
+
+    assert_eq!(store.render("notes.md", Channel::Main).unwrap().text(), DOC);
+    assert!(store.proposals().unwrap().is_empty());
+    assert_eq!(store.log().unwrap().len(), 1);
+    assert!(matches!(store.deny(p), Err(Error::NoProposal(_))));
+    // The change file stays, for pruning later.
+    let s = hash.to_base32();
+    let file = ws
+        .path()
+        .join(STORE_DIR)
+        .join("changes")
+        .join(&s[..2])
+        .join(format!("{}.change", &s[2..]));
+    assert!(file.is_file(), "{}", file.display());
+}
+
+#[test]
+fn a_proposal_left_behind_after_its_patches_were_logged_is_closed_on_open() {
+    let (ws, mut store) = store_with_doc();
+    let p = store.open_proposal("Fix the second line").unwrap();
+    store
+        .stage_text(p, "notes.md", "# Notes\nfirst\nsecond, fixed\n")
+        .unwrap();
+    let file = ws
+        .path()
+        .join(STORE_DIR)
+        .join("proposals")
+        .join(format!("{p}.md"));
+    let saved = std::fs::read(&file).unwrap();
+    store.approve(p).unwrap();
+    drop(store);
+    // As if approve stopped after logging, before closing the proposal.
+    std::fs::write(&file, saved).unwrap();
+
+    let store = Store::open(ws.path()).unwrap();
+    assert!(store.proposals().unwrap().is_empty());
+    assert_eq!(
+        store.render("notes.md", Channel::Main).unwrap().text(),
+        "# Notes\nfirst\nsecond, fixed\n"
+    );
+}
