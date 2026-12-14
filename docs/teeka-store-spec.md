@@ -45,7 +45,7 @@ pijul-core = { version = "=1.0.0-beta.27", default-features = false,
     changes/AB/ABCD….change    pijul patches, content-addressed (truth)
     pristine/db                sanakirja graph (cache, never synced)
     log                        approved patch hashes in apply order (truth)
-    notes/foo.md               sidecar: hash, commits and intents, pointer index
+    sidecars/notes/foo.md      sidecar: file hash (later: refs, pointer index)
     pending/notes/foo.md       rendered pending view (cache)
     proposals/p3.md            open proposal: base, staged patches, intent (truth)
     cache/notes/foo.md.ids     line IDs foo.md ever had, up to a log entry (cache)
@@ -173,14 +173,20 @@ Merge rules, checked on eleven two-sided scenarios applied in both orders:
 
 ## Hash check
 
-- After every bake the sidecar stores `blake3(file bytes)` and `main`'s pijul
-  Merkle state.
-- Every command first compares the file on disk with the stored hash, and the
-  pristine's Merkle with the stored Merkle.
-- File mismatch: an external edit. The CLI decides what to do (open question 3
-  in the CLI spec); the store offers `record_external`.
-- Merkle mismatch: the pristine is out of step with `log` (partial sync, crash).
-  Rebuild the pristine from `log`.
+- Each document's sidecar stores `blake3(file bytes)` as teeka last read or
+  wrote them: on `track`, `record_external`, and `baked` (which the CLI calls
+  after writing approved text to disk).
+- Every command first runs `check`, which compares the file on disk with that
+  hash and with the approved render: `Clean`, `Unbaked` (approved text not
+  yet written), `External` (changed without teeka) or `Missing`.
+- `External`: the CLI decides what to do (open question 3 in the CLI spec);
+  the store offers `record_external`.
+- The pristine is in step when each channel holds what the truth says: `main`
+  the patches in `log` (same count, same last patch), each open proposal the
+  log up to its base plus its staged patches. Otherwise (partial sync, crash,
+  deleted pristine) opening the store rebuilds it.
+- No Merkle is written to synced files: pijul's Merkle depends on apply order,
+  so it is only meaningful on one machine.
 - The pending view has its own hash in the sidecar; a mismatch there means the
   person saved the pending file, so it is diffed and staged into the proposal.
 
@@ -191,7 +197,7 @@ Merge rules, checked on eleven two-sided scenarios applied in both orders:
 - Moves: a pointer into a moved section resolves `moved`; an edit in `$EDITOR`
   that moves text resolves `changed`.
 - Hash check: a write that bypasses the CLI is caught; a deleted pristine is
-  rebuilt from `log` and gives the same Merkle.
+  rebuilt from `log` with the same IDs and, on the same machine, the same Merkle.
 - All tests run on temp directories with synthetic text. No network.
 
 ## Implementation plan
