@@ -234,13 +234,56 @@ impl Store {
         Ok(())
     }
 
-    /// Whether `main` in the pristine holds exactly the patches in `log`:
-    /// the same number, ending with the same one. Patches only reach `main`
-    /// through the store, which logs each, so that is enough.
+    /// Whether every channel in the pristine holds exactly the patches the
+    /// truth says it should: `main` the log, each open proposal the log up
+    /// to its base plus its staged patches.
     fn in_step_with_log(&self) -> Result<bool> {
         let log = self.log()?;
+        if !self.holds(Channel::Main, &log)? {
+            return Ok(false);
+        }
+        // A proposal channel without a proposal file was closed by a deny
+        // or approve whose pristine commit never happened.
+        let open: HashSet<String> = self
+            .proposals()?
+            .into_iter()
+            .map(|p| Channel::Proposal(p).name())
+            .collect();
+        {
+            let txn = self.txn()?;
+            let t = txn.read();
+            for c in t.channels(&SmallString::from_str("p/")).map_err(pijul)? {
+                let name = pijul_core::ChannelTxnT::name(&*t, &*c.read()).to_string();
+                if name.starts_with("p/") && !open.contains(&name) {
+                    return Ok(false);
+                }
+            }
+        }
+        for p in self.proposals()? {
+            if !self.holds(Channel::Proposal(p), &self.expected(&log, p)?)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The patches proposal `p`'s channel should hold, in apply order.
+    fn expected(&self, log: &[Hash], p: ProposalId) -> Result<Vec<Hash>> {
+        let proposal = self.proposal(p)?;
+        let base = log.get(..proposal.base).ok_or(Error::BadProposal(p))?;
+        Ok(base.iter().chain(&proposal.patches).copied().collect())
+    }
+
+    /// Whether channel `at` exists and holds as many patches as `patches`,
+    /// ending with the same one. Patches only reach a channel through the
+    /// store, which writes each down, so that is enough.
+    fn holds(&self, at: Channel, patches: &[Hash]) -> Result<bool> {
         let txn = self.txn()?;
-        let channel = open_channel(&txn, Channel::Main)?;
+        let channel = match open_channel(&txn, at) {
+            Ok(channel) => channel,
+            Err(Error::NoProposal(_)) => return Ok(false),
+            Err(e) => return Err(e),
+        };
         let t = txn.read();
         let c = channel.read();
         let at = |n: u64| -> Result<Option<Hash>> {
@@ -256,17 +299,18 @@ impl Store {
             }
             Ok(Some(Hash::from(*t.get_external(&pair.a).map_err(pijul)?)))
         };
-        Ok(match log.last() {
+        Ok(match patches.last() {
             None => at(0)?.is_none(),
             Some(last) => {
-                let n = log.len() as u64;
+                let n = patches.len() as u64;
                 at(n - 1)?.as_ref() == Some(last) && at(n)?.is_none()
             }
         })
     }
 
-    /// Throw the pristine away and build it again by applying `log` in
-    /// order to `main`, then restore the file tree from the result.
+    /// Throw the pristine away and build it again from the truth: apply
+    /// `log` in order to `main` and restore the file tree from it, then
+    /// rebuild each open proposal from its base and staged patches.
     fn rebuild(&mut self) -> Result<()> {
         let dir = self.root.join(STORE_DIR).join("pristine");
         // Close the old database before deleting it.
@@ -274,23 +318,17 @@ impl Store {
         std::fs::remove_dir_all(&dir)?;
         std::fs::create_dir_all(&dir)?;
         self.pristine = Pristine::new(dir.join("db")).map_err(pijul)?;
+        let log = self.log()?;
         let txn = self.txn()?;
-        let channel = open_channel(&txn, Channel::Main)?;
-        for hash in self.log()? {
-            if !self.changes.has_change(&hash) {
-                return Err(Error::MissingChange(hash));
-            }
-            txn.write()
-                .apply_change(&self.changes, &mut *channel.write(), &hash)
-                .map_err(pijul)?;
-        }
+        let main = open_channel(&txn, Channel::Main)?;
+        self.apply_all(&txn, &main, &log)?;
         // Applying patches fills the graph but not the tree of tracked
         // paths; outputting `main` into a throwaway working copy does.
         pijul_core::output::output_repository_no_pending(
             &Memory::new(),
             &self.changes,
             &txn,
-            &channel,
+            &main,
             "",
             false,
             None,
@@ -298,8 +336,32 @@ impl Store {
             0,
         )
         .map_err(pijul)?;
-        drop(channel);
+        drop(main);
+        for p in self.proposals()? {
+            let channel = txn
+                .write()
+                .open_or_create_channel(&SmallString::from_str(&Channel::Proposal(p).name()))
+                .map_err(pijul)?;
+            self.apply_all(&txn, &channel, &self.expected(&log, p)?)?;
+        }
         txn.commit().map_err(pijul)?;
+        Ok(())
+    }
+
+    fn apply_all(
+        &self,
+        txn: &ArcTxn<Txn>,
+        channel: &ChannelRef<Txn>,
+        patches: &[Hash],
+    ) -> Result<()> {
+        for hash in patches {
+            if !self.changes.has_change(hash) {
+                return Err(Error::MissingChange(*hash));
+            }
+            txn.write()
+                .apply_change(&self.changes, &mut *channel.write(), hash)
+                .map_err(pijul)?;
+        }
         Ok(())
     }
 
@@ -418,9 +480,11 @@ impl Store {
             },
         )?;
         drop(channel);
-        txn.commit().map_err(pijul)?;
+        // The proposal file is the truth, so it goes first: if the commit
+        // never happens, the rebuild applies the patch it lists.
         proposal.patches.push(hash);
         self.write_proposal(&proposal)?;
+        txn.commit().map_err(pijul)?;
         Ok(Some(hash))
     }
 
@@ -429,10 +493,11 @@ impl Store {
     /// moved since the proposal was opened, this fails with
     /// [`Error::NeedsMerge`] and changes nothing.
     ///
-    /// The log is written before the pristine commits, and the proposal is
-    /// closed last. A crash before the commit leaves the log ahead, which
-    /// the next open rebuilds; a crash before the close leaves a proposal
-    /// whose patches are all logged, which the next open closes.
+    /// The truth is written before the pristine commits: first the log,
+    /// then the proposal file is removed. A crash between the two leaves a
+    /// proposal whose patches are all logged, which the next open closes;
+    /// a crash before the commit leaves the pristine behind, which the
+    /// next open rebuilds.
     pub fn approve(&mut self, p: ProposalId) -> Result<Vec<Hash>> {
         let proposal = self.proposal(p)?;
         if self.log()?.len() != proposal.base {
@@ -448,8 +513,8 @@ impl Store {
         drop(main);
         self.drop_proposal_channel(&txn, p)?;
         self.append_log(&proposal.patches)?;
-        txn.commit().map_err(pijul)?;
         std::fs::remove_file(self.proposal_path(p))?;
+        txn.commit().map_err(pijul)?;
         Ok(proposal.patches)
     }
 
@@ -459,8 +524,10 @@ impl Store {
         self.proposal(p)?;
         let txn = self.txn()?;
         self.drop_proposal_channel(&txn, p)?;
-        txn.commit().map_err(pijul)?;
+        // Closing the proposal file is the denial; a channel left behind
+        // by a crash is dropped on the next open.
         std::fs::remove_file(self.proposal_path(p))?;
+        txn.commit().map_err(pijul)?;
         Ok(())
     }
 

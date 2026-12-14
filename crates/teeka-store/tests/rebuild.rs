@@ -90,3 +90,126 @@ fn a_logged_patch_whose_change_file_has_not_arrived_is_named() {
         Ok(_) => panic!("expected MissingChange, got a store"),
     }
 }
+
+#[test]
+fn open_proposals_are_rebuilt_from_their_base() {
+    let ws = tempfile::tempdir().unwrap();
+    let mut store = Store::open(ws.path()).unwrap();
+    store.track("a.md", DOC).unwrap();
+    let p = store.open_proposal("Older proposal").unwrap();
+    store.stage_text(p, "a.md", "# Notes\nfirst\n").unwrap();
+    // main moves on after p was opened; q is opened on top of it.
+    store
+        .record_external("a.md", "# Notes\nfirst\nsecond\nthird\n")
+        .unwrap();
+    let q = store.open_proposal("Newer proposal").unwrap();
+    store
+        .stage_text(q, "a.md", "# Notes\nfirst\nsecond\nthird\nfourth\n")
+        .unwrap();
+    let rp = store.render("a.md", Channel::Proposal(p)).unwrap();
+    let rq = store.render("a.md", Channel::Proposal(q)).unwrap();
+    drop(store);
+
+    std::fs::remove_dir_all(pristine(ws.path())).unwrap();
+    let mut store = Store::open(ws.path()).unwrap();
+    // Each proposal is main as it was when it was opened, plus its patches.
+    assert_eq!(store.render("a.md", Channel::Proposal(p)).unwrap(), rp);
+    assert_eq!(store.render("a.md", Channel::Proposal(q)).unwrap(), rq);
+    store.approve(q).unwrap();
+    assert_eq!(store.render("a.md", Channel::Main).unwrap(), rq);
+}
+
+#[test]
+fn a_pristine_missing_a_proposal_is_rebuilt() {
+    let ws = tempfile::tempdir().unwrap();
+    let backup = tempfile::tempdir().unwrap();
+    let mut store = Store::open(ws.path()).unwrap();
+    store.track("a.md", DOC).unwrap();
+    drop(store);
+    let old = backup.path().join("db");
+    std::fs::copy(pristine(ws.path()).join("db"), &old).unwrap();
+
+    // main is unchanged, but the old pristine has no channel for p.
+    let mut store = Store::open(ws.path()).unwrap();
+    let p = store.open_proposal("Shorten").unwrap();
+    store.stage_text(p, "a.md", "# Notes\n").unwrap();
+    drop(store);
+    std::fs::copy(&old, pristine(ws.path()).join("db")).unwrap();
+
+    let store = Store::open(ws.path()).unwrap();
+    assert_eq!(
+        store.render("a.md", Channel::Proposal(p)).unwrap().text(),
+        "# Notes\n"
+    );
+}
+
+/// Copy the pristine aside, run `f`, then put the old pristine back: the
+/// state a crash leaves when the truth files were written but the pristine
+/// transaction never committed.
+fn with_old_pristine(ws: &std::path::Path, f: impl FnOnce()) {
+    let backup = tempfile::tempdir().unwrap();
+    let old = backup.path().join("db");
+    std::fs::copy(pristine(ws).join("db"), &old).unwrap();
+    f();
+    std::fs::copy(&old, pristine(ws).join("db")).unwrap();
+}
+
+#[test]
+fn a_denied_proposal_stays_closed_if_its_channel_survived() {
+    let ws = tempfile::tempdir().unwrap();
+    let mut store = Store::open(ws.path()).unwrap();
+    store.track("a.md", DOC).unwrap();
+    let p = store.open_proposal("Not wanted").unwrap();
+    store.stage_text(p, "a.md", "# Notes\n").unwrap();
+    drop(store);
+    with_old_pristine(ws.path(), || {
+        Store::open(ws.path()).unwrap().deny(p).unwrap();
+    });
+
+    let store = Store::open(ws.path()).unwrap();
+    assert!(store.proposals().unwrap().is_empty());
+    assert!(matches!(
+        store.render("a.md", Channel::Proposal(p)),
+        Err(teeka_store::Error::NoProposal(_))
+    ));
+}
+
+#[test]
+fn an_approved_empty_proposal_stays_closed_if_its_channel_survived() {
+    let ws = tempfile::tempdir().unwrap();
+    let mut store = Store::open(ws.path()).unwrap();
+    store.track("a.md", DOC).unwrap();
+    let p = store.open_proposal("Nothing yet").unwrap();
+    drop(store);
+    with_old_pristine(ws.path(), || {
+        Store::open(ws.path()).unwrap().approve(p).unwrap();
+    });
+
+    let store = Store::open(ws.path()).unwrap();
+    assert!(store.proposals().unwrap().is_empty());
+    assert!(matches!(
+        store.render("a.md", Channel::Proposal(p)),
+        Err(teeka_store::Error::NoProposal(_))
+    ));
+}
+
+#[test]
+fn a_staged_patch_survives_a_pristine_that_missed_it() {
+    let ws = tempfile::tempdir().unwrap();
+    let mut store = Store::open(ws.path()).unwrap();
+    store.track("a.md", DOC).unwrap();
+    let p = store.open_proposal("Shorten").unwrap();
+    drop(store);
+    with_old_pristine(ws.path(), || {
+        Store::open(ws.path())
+            .unwrap()
+            .stage_text(p, "a.md", "# Notes\n")
+            .unwrap();
+    });
+
+    let store = Store::open(ws.path()).unwrap();
+    assert_eq!(
+        store.render("a.md", Channel::Proposal(p)).unwrap().text(),
+        "# Notes\n"
+    );
+}
