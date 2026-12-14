@@ -1,4 +1,5 @@
 //! `teeka reanchor`: re-anchor a stream of cases, one JSON object per line.
+//! `teeka import`: see [`teeka_cli::import`].
 //!
 //! Input line (field names follow teeka-bench's `spans.jsonl`):
 //!
@@ -18,6 +19,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, Write};
+use std::path::Path;
 use std::process::ExitCode;
 use teeka_core::anchor::{
     Options, Status, TextAnchor, TextPositionSelector, TextQuoteSelector, Via, reanchor,
@@ -83,13 +85,47 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
+const USAGE: &str = "usage:
+  teeka reanchor < cases.jsonl > answers.jsonl
+  teeka import plan SOURCE --into DIR
+  teeka import apply ID";
+
+/// `teeka import ...`, run in the current directory as the workspace.
+fn import(args: &[&str]) -> Result<(), String> {
+    use teeka_cli::import;
+    let workspace = Path::new(".");
+    match args {
+        ["plan", source, "--into", into] => {
+            let plan = import::plan(workspace, Path::new(source), Path::new(into));
+            println!("{}: {} rows", plan.id, plan.rows.len());
+        }
+        ["apply", id] => {
+            let id = id
+                .strip_prefix('i')
+                .and_then(|n| n.parse().ok())
+                .map(import::ImportId)
+                .ok_or_else(|| format!("not an import id: {id}"))?;
+            let plan = import::read_plan(workspace, id);
+            let done = import::apply(workspace, &plan);
+            println!("copied {} files; opened {}", done.copied, done.proposal);
+        }
+        _ => return Err(USAGE.into()),
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args != ["reanchor"] {
-        eprintln!("usage: teeka reanchor < cases.jsonl > answers.jsonl");
-        return ExitCode::from(2);
-    }
-    match run() {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let result = match args.as_slice() {
+        ["reanchor"] => run(),
+        ["import", rest @ ..] => import(rest),
+        _ => {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("teeka: {e}");
