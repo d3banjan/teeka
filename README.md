@@ -68,7 +68,9 @@ Two library crates and the `teeka` CLI exist so far.
   git repository's notes into the workspace as one proposal
   ([docs/import.md](docs/import.md)).
 - `teeka approve P` approves a proposal and writes its files, read-only;
-  `teeka status` lists open proposals and files not as approved.
+  `teeka write` writes approved files not on disk yet (after an approve
+  that stopped partway); `teeka status` lists open proposals and files
+  not as approved.
 - `teeka reanchor` re-anchors quote selectors for the benchmark.
 
 ### How quote re-anchoring works

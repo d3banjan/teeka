@@ -156,6 +156,38 @@ fn a_document_named_like_an_old_temp_file_is_approved_too() {
 }
 
 #[test]
+fn write_finishes_approved_files_that_are_not_on_disk() {
+    let ws = tempfile::tempdir().unwrap();
+    let mut store = Store::open(ws.path()).unwrap();
+    let p = store.open_proposal("Import demo@1234567").unwrap();
+    store.stage_new(p, "notes/a.md", "a\n").unwrap();
+    store.stage_new(p, "notes/b.md", "b\n").unwrap();
+    drop(store);
+    workspace::approve(ws.path(), p).unwrap();
+    // As if approve had stopped after writing a.md.
+    std::fs::remove_file(ws.path().join("notes/b.md")).unwrap();
+    // And a file changed by hand, which write must leave alone.
+    let a = ws.path().join("notes/a.md");
+    let mut perms = std::fs::metadata(&a).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    std::fs::set_permissions(&a, perms).unwrap();
+    std::fs::write(&a, "by hand\n").unwrap();
+
+    assert_eq!(workspace::write(ws.path()).unwrap(), ["notes/b.md"]);
+    let b = ws.path().join("notes/b.md");
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "b\n");
+    assert!(std::fs::metadata(&b).unwrap().permissions().readonly());
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "by hand\n");
+    assert_eq!(
+        workspace::status(ws.path()).unwrap().files,
+        [("notes/a.md".to_string(), FileState::External)]
+    );
+    // Nothing left to write.
+    assert!(workspace::write(ws.path()).unwrap().is_empty());
+}
+
+#[test]
 fn a_file_in_the_way_of_a_temp_file_is_named_and_kept() {
     let ws = tempfile::tempdir().unwrap();
     let p = proposal_with_new_note(ws.path());
@@ -181,6 +213,42 @@ fn a_file_in_the_way_of_a_temp_file_is_named_and_kept() {
         std::fs::read_to_string(dir.join("notes.md")).unwrap(),
         "# Notes\nfirst\n"
     );
+}
+
+#[test]
+fn write_finishes_new_files_an_approve_never_wrote() {
+    let ws = tempfile::tempdir().unwrap();
+    let p = proposal_with_new_note(ws.path());
+    // As if approve had stopped right after approving.
+    Store::open(ws.path()).unwrap().approve(p).unwrap();
+    assert_eq!(
+        workspace::status(ws.path()).unwrap().files,
+        [("projects/demo/notes.md".to_string(), FileState::Missing)]
+    );
+    assert_eq!(
+        workspace::write(ws.path()).unwrap(),
+        ["projects/demo/notes.md"]
+    );
+    assert!(workspace::status(ws.path()).unwrap().files.is_empty());
+}
+
+#[test]
+fn write_records_files_an_approve_wrote_but_never_recorded() {
+    let ws = tempfile::tempdir().unwrap();
+    let p = proposal_with_new_note(ws.path());
+    // As if approve had moved the file into place and stopped before
+    // recording its hash.
+    Store::open(ws.path()).unwrap().approve(p).unwrap();
+    let file = ws.path().join("projects/demo/notes.md");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "# Notes\nfirst\n").unwrap();
+
+    assert_eq!(
+        workspace::write(ws.path()).unwrap(),
+        ["projects/demo/notes.md"]
+    );
+    assert!(workspace::status(ws.path()).unwrap().files.is_empty());
+    assert!(std::fs::metadata(&file).unwrap().permissions().readonly());
 }
 
 #[test]
@@ -219,5 +287,26 @@ fn a_note_with_a_long_name_is_approved() {
     assert_eq!(
         std::fs::read_to_string(ws.path().join(&name)).unwrap(),
         "long\n"
+    );
+}
+
+#[test]
+fn write_keeps_going_past_a_file_it_cannot_write() {
+    let ws = tempfile::tempdir().unwrap();
+    let mut store = Store::open(ws.path()).unwrap();
+    let p = store.open_proposal("Import demo@1234567").unwrap();
+    store.stage_new(p, "projects/demo/a.md", "a\n").unwrap();
+    store.stage_new(p, "projects/demo/b.md", "b\n").unwrap();
+    // As if approve had stopped right after approving.
+    store.approve(p).unwrap();
+    drop(store);
+    // Something that is not a file sits where a.md goes.
+    std::fs::create_dir_all(ws.path().join("projects/demo/a.md")).unwrap();
+
+    let err = workspace::write(ws.path()).unwrap_err();
+    assert!(err.contains("projects/demo/a.md"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("projects/demo/b.md")).unwrap(),
+        "b\n"
     );
 }
