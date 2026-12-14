@@ -48,10 +48,11 @@ pijul-core = { version = "=1.0.0-beta.27", default-features = false,
     notes/foo.md               sidecar: hash, commits and intents, pointer index
     pending/notes/foo.md       rendered pending view (cache)
     proposals/p3.md            open proposal: base, staged patches, intent (truth)
+    cache/notes/foo.md.ids     line IDs foo.md ever had, up to a log entry (cache)
 ```
 
 - **Truth:** patch files, `log`, open proposals, sidecars. **Cache:**
-  `pristine/`, `pending/`, the sidecar's pointer-index section.
+  `pristine/`, `pending/`, `cache/`, the sidecar's pointer-index section.
 - The pristine is rebuildable by applying `log` in order, so it
   goes in `.stignore` and each machine builds its own. Syncthing then only
   ever merges sets of immutable patch files plus small text files.

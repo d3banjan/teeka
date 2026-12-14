@@ -11,8 +11,8 @@
 use pijul_core::change::{Atom, Change, ChangeHeader};
 use pijul_core::changestore::ChangeStore;
 use pijul_core::changestore::filesystem::FileSystem;
-use pijul_core::pristine::Base32;
 use pijul_core::pristine::sanakirja::{MutTxn0, Pristine};
+use pijul_core::pristine::{Base32, ChangePosition};
 use pijul_core::small_string::SmallString;
 use pijul_core::vertex_buffer::VertexBuffer;
 use pijul_core::working_copy::memory::Memory;
@@ -37,6 +37,8 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("pristine: {0}")]
     Pristine(String),
+    #[error("not a plain path inside the workspace: {0:?}")]
+    BadPath(String),
     #[error("{0} is already tracked")]
     AlreadyTracked(String),
     #[error("{0} is not tracked")]
@@ -383,6 +385,7 @@ impl Store {
     /// Start tracking `path` with `text` as its first version, recorded on
     /// the approved state. Returns the patch hash.
     pub fn track(&mut self, path: &str, text: &str) -> Result<Hash> {
+        check_path(path)?;
         let txn = self.txn()?;
         if pijul_core::fs::find_inode(&*txn.read(), path).is_ok() {
             return Err(Error::AlreadyTracked(path.into()));
@@ -675,7 +678,8 @@ impl Store {
     /// level; [`markdown_heading`] does that for Markdown.
     ///
     /// Telling a tombstone from an unknown ID needs every line the file
-    /// ever had, so this reads every patch on `at` once.
+    /// ever had. Those are cached per document, so this reads only the
+    /// patches logged since the last view, plus a proposal's own.
     pub fn view(
         &self,
         path: &str,
@@ -707,9 +711,40 @@ impl Store {
 
     /// Every line ID `path` has ever had on `at`, alive or not: the lines
     /// of each vertex that a patch on `at` added to this file.
+    ///
+    /// For `main` these are cached in `.teeka/cache/<path>.ids` along with
+    /// how much of the log they cover, so only patches logged since are
+    /// read. A proposal starts from `main`'s IDs at its base, when the
+    /// cache covers exactly that, and adds its own patches.
     fn known_lines(&self, path: &str, at: Channel) -> Result<HashSet<LineId>> {
+        let file = self.file_key(path)?;
+        let log = self.log()?;
+        let (upto, own) = match at {
+            Channel::Main => (log.len(), Vec::new()),
+            Channel::Proposal(p) => {
+                let proposal = self.proposal(p)?;
+                (proposal.base, proposal.patches)
+            }
+        };
+        let (mut known, from) = match self.read_cache(path, &log) {
+            Some((n, ids)) if n == upto || (at == Channel::Main && n < upto) => (ids, n),
+            _ => (HashSet::new(), 0),
+        };
+        let base = log
+            .get(..upto)
+            .ok_or(Error::BadLog(format!("{upto} entries")))?;
+        self.scan(&base[from..], file, &mut known)?;
+        if at == Channel::Main && from != upto {
+            self.write_cache(path, base, &known)?;
+        }
+        self.scan(&own, file, &mut known)?;
+        Ok(known)
+    }
+
+    /// The vertex that stands for `path` itself: the patch that added the
+    /// file and the position in it. New lines of the file name it.
+    fn file_key(&self, path: &str) -> Result<(Hash, ChangePosition)> {
         let txn = self.txn()?;
-        let channel = open_channel(&txn, at)?;
         let t = txn.read();
         let inode =
             pijul_core::fs::find_inode(&*t, path).map_err(|_| Error::NotTracked(path.into()))?;
@@ -717,23 +752,23 @@ impl Store {
             .get_inodes(&inode, None)
             .map_err(pijul)?
             .ok_or_else(|| Error::NotTracked(path.into()))?;
-        let inode_change: Hash = (*t.get_external(&inode.change).map_err(pijul)?).into();
-        let mut hashes = Vec::new();
-        for entry in
-            pijul_core::pristine::changeid_log(&*t, &*channel.read(), 0u64.into()).map_err(pijul)?
-        {
-            let (_, pair) = entry.map_err(pijul)?;
-            hashes.push(Hash::from(*t.get_external(&pair.a).map_err(pijul)?));
-        }
-        drop(t);
-        let mut known = HashSet::new();
-        for hash in hashes {
+        let change: Hash = (*t.get_external(&inode.change).map_err(pijul)?).into();
+        Ok((change, inode.pos))
+    }
+
+    /// Add to `known` every line that one of `patches` added to `file`.
+    fn scan(
+        &self,
+        patches: &[Hash],
+        file: (Hash, ChangePosition),
+        known: &mut HashSet<LineId>,
+    ) -> Result<()> {
+        for &hash in patches {
             let change = self.changes.get_change(&hash)?;
             for hunk in &change.changes {
                 for atom in hunk.iter() {
                     let Atom::NewVertex(v) = atom else { continue };
-                    let owner = v.inode.change.unwrap_or(hash);
-                    if owner != inode_change || v.inode.pos != inode.pos {
+                    if (v.inode.change.unwrap_or(hash), v.inode.pos) != file {
                         continue;
                     }
                     let (start, end) = (v.start.0.as_u64() as usize, v.end.0.as_u64() as usize);
@@ -745,7 +780,59 @@ impl Store {
                 }
             }
         }
-        Ok(known)
+        Ok(())
+    }
+
+    fn cache_path(&self, path: &str) -> PathBuf {
+        self.root
+            .join(STORE_DIR)
+            .join("cache")
+            .join(format!("{path}.ids"))
+    }
+
+    /// The cached IDs of `path` and how many log entries they cover, if the
+    /// cache exists and its last entry matches `log`. Anything else is
+    /// treated as no cache.
+    fn read_cache(&self, path: &str, log: &[Hash]) -> Option<(usize, HashSet<LineId>)> {
+        let text = std::fs::read_to_string(self.cache_path(path)).ok()?;
+        let mut lines = text.lines();
+        let mut header = lines.next()?.strip_prefix("log ")?.split(' ');
+        let n: usize = header.next()?.parse().ok()?;
+        let last = header.next()?;
+        let matches = match n {
+            0 => last == "-",
+            n => log.get(n - 1).is_some_and(|h| h.to_base32() == last),
+        };
+        if !matches {
+            return None;
+        }
+        let ids = lines
+            .map(|l| {
+                let (change, offset) = l.split_once(' ')?;
+                Some(LineId::new(change, offset.parse().ok()?))
+            })
+            .collect::<Option<_>>()?;
+        Some((n, ids))
+    }
+
+    /// Write the IDs `path` has after the patches in `log`. A cache, so
+    /// it is written to a temporary file and renamed into place.
+    fn write_cache(&self, path: &str, log: &[Hash], known: &HashSet<LineId>) -> Result<()> {
+        let file = self.cache_path(path);
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let last = log.last().map_or("-".into(), |h| h.to_base32());
+        let mut ids: Vec<_> = known.iter().collect();
+        ids.sort_by(|a, b| (&a.change, a.offset).cmp(&(&b.change, b.offset)));
+        let mut text = format!("log {} {last}\n", log.len());
+        for id in ids {
+            text += &format!("{} {}\n", id.change, id.offset);
+        }
+        let tmp = file.with_extension("ids.tmp");
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(tmp, file)?;
+        Ok(())
     }
 
     fn txn(&self) -> Result<ArcTxn<Txn>> {
@@ -900,6 +987,27 @@ fn write_durably(path: &Path, bytes: &[u8]) -> Result<()> {
         std::fs::File::open(dir)?.sync_all()?;
     }
     Ok(())
+}
+
+/// A document path is relative to the workspace root, `/`-separated, and
+/// every component is a plain name: the store joins it under `.teeka/`, so
+/// `..`, `.`, empty components, absolute paths and Windows drive prefixes
+/// (any `:` or `\`) could reach other files. Names starting with `.teeka`
+/// are reserved: `.teeka/` holds the store, and its temporary files are
+/// named `.teeka-tmp.*`.
+fn check_path(path: &str) -> Result<()> {
+    let plain = |c: &str| {
+        !c.is_empty()
+            && c != "."
+            && c != ".."
+            && !c.contains(['\\', ':'])
+            && !c.starts_with(".teeka")
+    };
+    if path.split('/').all(plain) {
+        Ok(())
+    } else {
+        Err(Error::BadPath(path.into()))
+    }
 }
 
 /// Open the channel for `at`. `main` is created on first use; a proposal's
