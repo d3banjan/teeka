@@ -118,3 +118,179 @@ fn a_move_keeps_a_missing_final_newline_unless_the_last_line_moves() {
         assert_eq!(after.text(), expected, "{doc:?}");
     }
 }
+
+#[test]
+fn a_pointer_follows_a_moved_section_before_and_after_approval() {
+    use teeka_core::anchor::Options;
+    use teeka_core::pointer::{LineGraph, PointerStatus, resolve, section_at};
+    use teeka_store::markdown_heading;
+
+    let ws = tempfile::tempdir().unwrap();
+    let mut store = Store::open(ws.path()).unwrap();
+    store.track("report.md", DOC).unwrap();
+    let v0 = store
+        .view("report.md", Channel::Main, markdown_heading)
+        .unwrap();
+    let at = v0
+        .lines()
+        .iter()
+        .position(|l| l.text == "## Power")
+        .unwrap();
+    let power = section_at(&v0, at).unwrap();
+    let p = store.open_proposal("Put power first").unwrap();
+    let r = store.render("report.md", Channel::Proposal(p)).unwrap();
+    let block = id(&r, "## Power")..=id(&r, "Most homes have power again.");
+    store
+        .stage_move(p, "report.md", block, Some(&id(&r, "## Rivers")))
+        .unwrap();
+
+    let check = |store: &Store, at: Channel| {
+        let v = store.view("report.md", at, markdown_heading).unwrap();
+        let found = resolve(&power, &v, v.moves(), &Options::default());
+        assert_eq!(found.status, PointerStatus::Moved, "{at:?}");
+        assert_eq!(found.lines, Some(2..4), "{at:?}");
+    };
+    check(&store, Channel::Proposal(p));
+    store.approve(p).unwrap();
+    check(&store, Channel::Main);
+    // The moves are cached with the IDs, and rebuilt from the log alike.
+    check(&store, Channel::Main);
+    std::fs::remove_dir_all(ws.path().join(STORE_DIR).join("cache")).unwrap();
+    check(&store, Channel::Main);
+}
+
+/// Where each line of `block` (indices into `before`) went: the line the
+/// view's moves lead to, as its index in `after`.
+fn followed(
+    store: &Store,
+    p: teeka_store::ProposalId,
+    before: &Rendered,
+    block: std::ops::RangeInclusive<usize>,
+) -> Vec<usize> {
+    use teeka_core::pointer::{LineGraph, LineState};
+    let v = store.view("d.md", Channel::Proposal(p), |_| None).unwrap();
+    block
+        .map(|i| match v.state(v.moves().follow(&before.lines[i].0).0) {
+            LineState::Alive(at) => at,
+            other => panic!("line {i} followed to {other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn the_map_follows_each_line_to_its_place_beside_equal_neighbours() {
+    // A blank line on both sides of the block lets a text diff place the
+    // insert (or the delete) one line off; the map must still lead each
+    // moved line to the copy at its own place.
+    for (doc, block, before, expected, places) in [
+        (
+            "x\nb\n\na\n\nc\n",
+            1..=2,
+            Some(5),
+            "x\na\n\nb\n\nc\n",
+            vec![3, 4],
+        ),
+        ("\nb\n\na\n", 1..=2, None, "\na\nb\n\n", vec![2, 3]),
+    ] {
+        let ws = tempfile::tempdir().unwrap();
+        let mut store = Store::open(ws.path()).unwrap();
+        store.track("d.md", doc).unwrap();
+        let p = store.open_proposal("Move").unwrap();
+        let r = store.render("d.md", Channel::Proposal(p)).unwrap();
+        let range = r.lines[*block.start()].0.clone()..=r.lines[*block.end()].0.clone();
+        let dest = before.map(|i: usize| r.lines[i].0.clone());
+        store.stage_move(p, "d.md", range, dest.as_ref()).unwrap();
+        let after = store.render("d.md", Channel::Proposal(p)).unwrap();
+        assert_eq!(after.text(), expected, "{doc:?}");
+        assert_eq!(followed(&store, p, &r, block), places, "{doc:?}");
+    }
+}
+
+#[test]
+fn a_pointer_follows_a_section_moved_twice() {
+    use teeka_core::anchor::Options;
+    use teeka_core::pointer::{LineGraph, PointerStatus, resolve, section_at};
+    use teeka_store::markdown_heading;
+
+    let ws = tempfile::tempdir().unwrap();
+    let mut store = Store::open(ws.path()).unwrap();
+    store.track("report.md", DOC).unwrap();
+    let v0 = store
+        .view("report.md", Channel::Main, markdown_heading)
+        .unwrap();
+    let at = v0
+        .lines()
+        .iter()
+        .position(|l| l.text == "## Power")
+        .unwrap();
+    let power = section_at(&v0, at).unwrap();
+    let p = store.open_proposal("Power first, then back").unwrap();
+    for before in [Some("## Rivers"), None] {
+        let r = store.render("report.md", Channel::Proposal(p)).unwrap();
+        let block = id(&r, "## Power")..=id(&r, "Most homes have power again.");
+        let dest = before.map(|t| id(&r, t));
+        store
+            .stage_move(p, "report.md", block, dest.as_ref())
+            .unwrap();
+    }
+    // Each move maps the section's lines on, so the first IDs chain to
+    // the last copy.
+    let v = store
+        .view("report.md", Channel::Proposal(p), markdown_heading)
+        .unwrap();
+    let found = resolve(&power, &v, v.moves(), &Options::default());
+    assert_eq!(found.status, PointerStatus::Moved);
+    assert_eq!(found.lines, Some(5..7));
+}
+
+#[test]
+fn every_section_of_a_spaced_markdown_file_can_move_anywhere() {
+    // Blank lines around every heading and body give a text diff many
+    // equal lines to reuse; the insert must still be exactly the block.
+    const SPACED: &str = "# T\n\n## A\n\na\n\n## B\n\nb\n\n## C\n\nc\n\n## D\n\nd\n";
+    let names = ["A", "B", "C", "D"];
+    for from in names {
+        for to in names.iter().map(Some).chain([None]) {
+            let ws = tempfile::tempdir().unwrap();
+            let mut store = Store::open(ws.path()).unwrap();
+            store.track("d.md", SPACED).unwrap();
+            let p = store.open_proposal("Move").unwrap();
+            let r = store.render("d.md", Channel::Proposal(p)).unwrap();
+            let at = |t: &str| r.lines.iter().position(|(_, l)| l == t).unwrap();
+            let (first, last) = (at(&format!("## {from}")), at(&from.to_lowercase()));
+            let dest = to.map(|t| at(&format!("## {t}")));
+            if dest.is_some_and(|d| (first..=last + 2).contains(&d))
+                || (dest.is_none() && from == "D")
+            {
+                continue; // already there
+            }
+            // The block is the heading, the blank line and the body.
+            let block = r.lines[first].0.clone()..=r.lines[last].0.clone();
+            let before = dest.map(|d| r.lines[d].0.clone());
+            store
+                .stage_move(p, "d.md", block, before.as_ref())
+                .unwrap_or_else(|e| panic!("{from} before {to:?}: {e}"));
+
+            let mut lines: Vec<&str> = r.lines.iter().map(|(_, t)| t.as_str()).collect();
+            let moved: Vec<&str> = lines.drain(first..=last).collect();
+            let insert = match dest {
+                Some(d) if d > last => d - moved.len(),
+                Some(d) => d,
+                None => lines.len(),
+            };
+            let place = insert..insert + moved.len();
+            lines.splice(insert..insert, moved);
+            let after = store.render("d.md", Channel::Proposal(p)).unwrap();
+            assert_eq!(
+                after.text(),
+                lines.join("\n") + "\n",
+                "{from} before {to:?}"
+            );
+            assert_eq!(
+                followed(&store, p, &r, first..=last),
+                place.collect::<Vec<_>>(),
+                "{from} before {to:?}"
+            );
+        }
+    }
+}

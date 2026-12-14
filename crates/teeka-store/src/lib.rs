@@ -21,10 +21,10 @@ use pijul_core::{
     MutTxnTExt, RecordBuilder, TreeTxnT, TxnT, Vertex,
 };
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
-use teeka_core::pointer::{Line, LineGraph, LineId, LineState};
+use teeka_core::pointer::{Line, LineGraph, LineId, LineState, MoveMap};
 
 /// Directory, under the workspace root, that holds the store.
 pub const STORE_DIR: &str = ".teeka";
@@ -54,6 +54,8 @@ pub enum Error {
     BadBlock(String),
     #[error("a move inserted {inserted} lines for {moved} moved ones")]
     MoveMismatch { moved: usize, inserted: usize },
+    #[error("unreadable teeka metadata in patch {0}")]
+    BadMetadata(String),
     #[error("a proposal needs an intent")]
     NoIntent,
     #[error("no open proposal {0}")]
@@ -942,7 +944,7 @@ impl Store {
         heading: impl Fn(&str) -> Option<u8>,
     ) -> Result<StoreView> {
         let rendered = self.render(path, at)?;
-        let known = self.known_lines(path, at)?;
+        let History { known, moves } = self.history(path, at)?;
         let lines: Vec<Line> = rendered
             .lines
             .into_iter()
@@ -961,17 +963,19 @@ impl Store {
             lines,
             index,
             known,
+            moves: moves.into_iter().collect(),
         })
     }
 
-    /// Every line ID `path` has ever had on `at`, alive or not: the lines
-    /// of each vertex that a patch on `at` added to this file.
+    /// Every line ID `path` has ever had on `at`, alive or not (the lines
+    /// of each vertex that a patch on `at` added to this file), and the
+    /// ID maps of the moves into it.
     ///
     /// For `main` these are cached in `.teeka/cache/<path>.ids` along with
     /// how much of the log they cover, so only patches logged since are
-    /// read. A proposal starts from `main`'s IDs at its base, when the
+    /// read. A proposal starts from `main`'s history at its base, when the
     /// cache covers exactly that, and adds its own patches.
-    fn known_lines(&self, path: &str, at: Channel) -> Result<HashSet<LineId>> {
+    fn history(&self, path: &str, at: Channel) -> Result<History> {
         let file = self.file_key(path)?;
         let log = self.log()?;
         let (upto, own) = match at {
@@ -981,19 +985,19 @@ impl Store {
                 (proposal.base, proposal.patches)
             }
         };
-        let (mut known, from) = match self.read_cache(path, &log) {
-            Some((n, ids)) if n == upto || (at == Channel::Main && n < upto) => (ids, n),
-            _ => (HashSet::new(), 0),
+        let (mut history, from) = match self.read_cache(path, &log) {
+            Some((n, h)) if n == upto || (at == Channel::Main && n < upto) => (h, n),
+            _ => (History::default(), 0),
         };
         let base = log
             .get(..upto)
             .ok_or(Error::BadLog(format!("{upto} entries")))?;
-        self.scan(&base[from..], file, &mut known)?;
+        self.scan(&base[from..], file, &mut history)?;
         if at == Channel::Main && from != upto {
-            self.write_cache(path, base, &known)?;
+            self.write_cache(path, base, &history)?;
         }
-        self.scan(&own, file, &mut known)?;
-        Ok(known)
+        self.scan(&own, file, &mut history)?;
+        Ok(history)
     }
 
     /// The vertex that stands for `path` itself: the patch that added the
@@ -1002,15 +1006,17 @@ impl Store {
         file_key_in(&self.txn()?, path)
     }
 
-    /// Add to `known` every line that one of `patches` added to `file`.
+    /// Add to `history` every line that one of `patches` added to `file`,
+    /// and the ID map of each of them that moved lines into it.
     fn scan(
         &self,
         patches: &[Hash],
         file: (Hash, ChangePosition),
-        known: &mut HashSet<LineId>,
+        history: &mut History,
     ) -> Result<()> {
         for &hash in patches {
             let change = self.changes.get_change(&hash)?;
+            let added = history.known.len();
             for hunk in &change.changes {
                 for atom in hunk.iter() {
                     let Atom::NewVertex(v) = atom else { continue };
@@ -1020,10 +1026,15 @@ impl Store {
                     let (start, end) = (v.start.0.as_u64() as usize, v.end.0.as_u64() as usize);
                     let mut offset = start;
                     for line in change.contents[start..end].split_inclusive(|b| *b == b'\n') {
-                        known.insert(LineId::new(hash.to_base32(), offset as u64));
+                        history
+                            .known
+                            .insert(LineId::new(hash.to_base32(), offset as u64));
                         offset += line.len();
                     }
                 }
+            }
+            if history.known.len() > added {
+                history.moves.extend(move_map(&change, &hash)?);
             }
         }
         Ok(())
@@ -1036,13 +1047,13 @@ impl Store {
             .join(format!("{path}.ids"))
     }
 
-    /// The cached IDs of `path` and how many log entries they cover, if the
-    /// cache exists and its last entry matches `log`. Anything else is
-    /// treated as no cache.
-    fn read_cache(&self, path: &str, log: &[Hash]) -> Option<(usize, HashSet<LineId>)> {
+    /// The cached history of `path` and how many log entries it covers, if
+    /// the cache exists, is in this format and its last entry matches
+    /// `log`. Anything else is treated as no cache.
+    fn read_cache(&self, path: &str, log: &[Hash]) -> Option<(usize, History)> {
         let text = std::fs::read_to_string(self.cache_path(path)).ok()?;
         let mut lines = text.lines();
-        let mut header = lines.next()?.strip_prefix("log ")?.split(' ');
+        let mut header = lines.next()?.strip_prefix(CACHE_HEADER)?.split(' ');
         let n: usize = header.next()?.parse().ok()?;
         let last = header.next()?;
         let matches = match n {
@@ -1052,28 +1063,39 @@ impl Store {
         if !matches {
             return None;
         }
-        let ids = lines
-            .map(|l| {
-                let (change, offset) = l.split_once(' ')?;
-                Some(LineId::new(change, offset.parse().ok()?))
-            })
-            .collect::<Option<_>>()?;
-        Some((n, ids))
+        let mut history = History::default();
+        for line in lines {
+            match line.split_once(' ')? {
+                ("move", pair) => {
+                    let (old, new) = pair.split_once(' ')?;
+                    history.moves.insert(parse_id(old)?, parse_id(new)?);
+                }
+                (change, offset) => {
+                    history
+                        .known
+                        .insert(LineId::new(change, offset.parse().ok()?));
+                }
+            }
+        }
+        Some((n, history))
     }
 
-    /// Write the IDs `path` has after the patches in `log`. A cache, so
-    /// it is written to a temporary file and renamed into place.
-    fn write_cache(&self, path: &str, log: &[Hash], known: &HashSet<LineId>) -> Result<()> {
+    /// Write the history `path` has after the patches in `log`. A cache,
+    /// so it is written to a temporary file and renamed into place.
+    fn write_cache(&self, path: &str, log: &[Hash], history: &History) -> Result<()> {
         let file = self.cache_path(path);
         if let Some(dir) = file.parent() {
             std::fs::create_dir_all(dir)?;
         }
         let last = log.last().map_or("-".into(), |h| h.to_base32());
-        let mut ids: Vec<_> = known.iter().collect();
+        let mut ids: Vec<_> = history.known.iter().collect();
         ids.sort_by(|a, b| (&a.change, a.offset).cmp(&(&b.change, b.offset)));
-        let mut text = format!("log {} {last}\n", log.len());
+        let mut text = format!("{CACHE_HEADER}{} {last}\n", log.len());
         for id in ids {
             text += &format!("{} {}\n", id.change, id.offset);
+        }
+        for (old, new) in &history.moves {
+            text += &format!("move {old} {new}\n");
         }
         let tmp = file.with_extension("ids.tmp");
         std::fs::write(&tmp, text)?;
@@ -1303,6 +1325,57 @@ pub struct StoreView {
     lines: Vec<Line>,
     index: HashMap<LineId, usize>,
     known: HashSet<LineId>,
+    moves: MoveMap,
+}
+
+impl StoreView {
+    /// Where moved lines went: old ID to new, from the ID map of every
+    /// move into this document. Pass it to the core's `resolve`.
+    pub fn moves(&self) -> &MoveMap {
+        &self.moves
+    }
+}
+
+/// What a document's lines have been: every ID it ever had, and where
+/// moved lines went.
+#[derive(Default)]
+struct History {
+    known: HashSet<LineId>,
+    moves: BTreeMap<LineId, LineId>,
+}
+
+/// First line of a cache file, before the log count. It names the format,
+/// so a cache written by an older version is rebuilt rather than misread.
+const CACHE_HEADER: &str = "v2 log ";
+
+/// A line ID as `Display` writes it: `change@offset`.
+fn parse_id(s: &str) -> Option<LineId> {
+    let (change, offset) = s.rsplit_once('@')?;
+    Some(LineId::new(change, offset.parse().ok()?))
+}
+
+/// The ID map a move-in patch carries in its metadata, as old ID to new
+/// ID; empty for any other patch.
+fn move_map(change: &Change, hash: &Hash) -> Result<Vec<(LineId, LineId)>> {
+    let bad = || Error::BadMetadata(hash.to_base32());
+    if change.hashed.metadata.is_empty() {
+        return Ok(Vec::new());
+    }
+    let meta: serde_json::Value =
+        serde_json::from_slice(&change.hashed.metadata).map_err(|_| bad())?;
+    let teeka = &meta["teeka"];
+    if teeka["kind"] != "move-in" {
+        return Ok(Vec::new());
+    }
+    let pairs = teeka["map"].as_array().ok_or_else(bad)?;
+    pairs
+        .iter()
+        .map(|pair| {
+            let old = pair[0].as_str().and_then(parse_id).ok_or_else(bad)?;
+            let offset = pair[1].as_u64().ok_or_else(bad)?;
+            Ok((old, LineId::new(hash.to_base32(), offset)))
+        })
+        .collect()
 }
 
 impl LineGraph for StoreView {
