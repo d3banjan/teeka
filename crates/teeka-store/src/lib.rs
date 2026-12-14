@@ -41,6 +41,8 @@ pub enum Error {
     AlreadyTracked(String),
     #[error("{0} is not tracked")]
     NotTracked(String),
+    #[error("the log names patch {} but its change file is not here (yet)", .0.to_base32())]
+    MissingChange(Hash),
     #[error("not a patch hash in .teeka/log: {0:?}")]
     BadLog(String),
     #[error("{path} has {count} conflicts on {channel}")]
@@ -134,11 +136,94 @@ impl Store {
         let pristine =
             Pristine::new(pristine_dir.join("db")).map_err(|e| Error::Pristine(e.to_string()))?;
         let changes = FileSystem::from_changes(changes_dir, CHANGE_CACHE);
-        Ok(Store {
+        let mut store = Store {
             root,
             pristine,
             changes,
+        };
+        if !store.in_step_with_log()? {
+            store.rebuild()?;
+        }
+        Ok(store)
+    }
+
+    /// Whether `main` in the pristine holds exactly the patches in `log`:
+    /// the same number, ending with the same one. Patches only reach `main`
+    /// through the store, which logs each, so that is enough.
+    fn in_step_with_log(&self) -> Result<bool> {
+        let log = self.log()?;
+        let txn = self.txn()?;
+        let channel = open_channel(&txn, Channel::Main)?;
+        let t = txn.read();
+        let c = channel.read();
+        let at = |n: u64| -> Result<Option<Hash>> {
+            let Some(entry) = pijul_core::pristine::changeid_log(&*t, &*c, n.into())
+                .map_err(pijul)?
+                .next()
+            else {
+                return Ok(None);
+            };
+            let (pos, pair) = entry.map_err(pijul)?;
+            if u64::from(*pos) != n {
+                return Ok(None);
+            }
+            Ok(Some(Hash::from(*t.get_external(&pair.a).map_err(pijul)?)))
+        };
+        Ok(match log.last() {
+            None => at(0)?.is_none(),
+            Some(last) => {
+                let n = log.len() as u64;
+                at(n - 1)?.as_ref() == Some(last) && at(n)?.is_none()
+            }
         })
+    }
+
+    /// Throw the pristine away and build it again by applying `log` in
+    /// order to `main`, then restore the file tree from the result.
+    fn rebuild(&mut self) -> Result<()> {
+        let dir = self.root.join(STORE_DIR).join("pristine");
+        // Close the old database before deleting it.
+        self.pristine = Pristine::new_anon().map_err(pijul)?;
+        std::fs::remove_dir_all(&dir)?;
+        std::fs::create_dir_all(&dir)?;
+        self.pristine = Pristine::new(dir.join("db")).map_err(pijul)?;
+        let txn = self.txn()?;
+        let channel = open_channel(&txn, Channel::Main)?;
+        for hash in self.log()? {
+            if !self.changes.has_change(&hash) {
+                return Err(Error::MissingChange(hash));
+            }
+            txn.write()
+                .apply_change(&self.changes, &mut *channel.write(), &hash)
+                .map_err(pijul)?;
+        }
+        // Applying patches fills the graph but not the tree of tracked
+        // paths; outputting `main` into a throwaway working copy does.
+        pijul_core::output::output_repository_no_pending(
+            &Memory::new(),
+            &self.changes,
+            &txn,
+            &channel,
+            "",
+            false,
+            None,
+            1,
+            0,
+        )
+        .map_err(pijul)?;
+        drop(channel);
+        txn.commit().map_err(pijul)?;
+        Ok(())
+    }
+
+    /// The pristine's Merkle state of `at`. It depends on the order patches
+    /// were applied, so it is only comparable on one machine.
+    pub fn state(&self, at: Channel) -> Result<String> {
+        let txn = self.txn()?;
+        let channel = open_channel(&txn, at)?;
+        let merkle =
+            pijul_core::pristine::current_state(&*txn.read(), &*channel.read()).map_err(pijul)?;
+        Ok(merkle.to_base32())
     }
 
     /// The workspace root this store belongs to.
