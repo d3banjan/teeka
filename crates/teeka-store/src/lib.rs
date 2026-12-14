@@ -1820,7 +1820,7 @@ fn write_durably(path: &Path, bytes: &[u8]) -> Result<()> {
 /// (any `:` or `\`) could reach other files. Names starting with `.teeka`
 /// are reserved: `.teeka/` holds the store, and its temporary files are
 /// named `.teeka-tmp.*`.
-fn check_path(path: &str) -> Result<()> {
+pub fn check_path(path: &str) -> Result<()> {
     let plain = |c: &str| {
         !c.is_empty()
             && c != "."

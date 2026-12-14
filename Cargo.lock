@@ -974,9 +974,11 @@ name = "teeka-cli"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "jiff",
  "serde",
  "serde_json",
  "teeka-core",
+ "teeka-store",
  "tempfile",
 ]
 
