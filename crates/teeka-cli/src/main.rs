@@ -96,8 +96,22 @@ fn import(args: &[&str]) -> Result<(), String> {
     let workspace = Path::new(".");
     match args {
         ["plan", source, "--into", into] => {
-            let plan = import::plan(workspace, Path::new(source), Path::new(into));
-            println!("{}: {} rows", plan.id, plan.rows.len());
+            let plan = import::plan(workspace, Path::new(source), Path::new(into))?;
+            let count = |a| plan.rows.iter().filter(|r| r.action == a).count();
+            let commit = plan.source.commit.as_deref().unwrap_or("-");
+            println!(
+                "{}: {} copy, {} cite, {} review (source {}, {} files modified)",
+                plan.id,
+                count(import::Action::Copy),
+                count(import::Action::Cite),
+                count(import::Action::Review),
+                &commit[..commit.len().min(7)],
+                plan.source.modified.len(),
+            );
+            println!(
+                "wrote .teeka/imports/{}.tsv; settle the review rows, then apply",
+                plan.id
+            );
         }
         ["apply", id] => {
             let id = id
@@ -105,7 +119,7 @@ fn import(args: &[&str]) -> Result<(), String> {
                 .and_then(|n| n.parse().ok())
                 .map(import::ImportId)
                 .ok_or_else(|| format!("not an import id: {id}"))?;
-            let plan = import::read_plan(workspace, id);
+            let plan = import::read_plan(workspace, id)?;
             let done = import::apply(workspace, &plan);
             println!("copied {} files; opened {}", done.copied, done.proposal);
         }
