@@ -96,6 +96,28 @@ fn a_new_file_on_an_open_proposal_survives_a_rebuild() {
 }
 
 #[test]
+fn the_store_lists_tracked_files_and_the_files_a_proposal_changes() {
+    let ws = tempfile::tempdir().unwrap();
+    let mut store = Store::open(ws.path()).unwrap();
+    store.track("a.md", "a\n").unwrap();
+    store.track("notes/b.md", "b\n").unwrap();
+    let p = store.open_proposal("Edit and add").unwrap();
+    store.stage_text(p, "notes/b.md", "b, edited\n").unwrap();
+    store.stage_new(p, "notes/c.md", "c\n").unwrap();
+
+    assert_eq!(store.tracked().unwrap(), ["a.md", "notes/b.md"]);
+    assert_eq!(
+        store.changed_paths(p).unwrap(),
+        ["notes/b.md", "notes/c.md"]
+    );
+    store.approve(p).unwrap();
+    assert_eq!(
+        store.tracked().unwrap(),
+        ["a.md", "notes/b.md", "notes/c.md"]
+    );
+}
+
+#[test]
 fn a_rebuild_with_an_open_proposal_keeps_files_approved_after_its_base() {
     let ws = tempfile::tempdir().unwrap();
     let p2 = {
@@ -236,6 +258,17 @@ fn a_file_cannot_be_added_over_a_folder() {
         store.stage_new(p, "d", "d\n"),
         Err(Error::AFolder(d)) if d == "d"
     ));
+}
+
+#[test]
+fn an_empty_new_file_is_among_the_changed_paths() {
+    let ws = tempfile::tempdir().unwrap();
+    let mut store = Store::open(ws.path()).unwrap();
+    store.track("README.md", "# Workspace\n").unwrap();
+    let p = store.open_proposal("Add").unwrap();
+    store.stage_new(p, "empty.md", "").unwrap();
+    store.stage_new(p, "full.md", "x\n").unwrap();
+    assert_eq!(store.changed_paths(p).unwrap(), ["empty.md", "full.md"]);
 }
 
 #[test]

@@ -49,7 +49,8 @@ Two library crates exist so far.
   intent; `stage_text` records patches on it and `stage_new` adds a new
   file; `approve` moves them onto the approved state and `.teeka/log`,
   unless a file it changes was approved since the proposal was opened;
-  `deny` drops it.
+  `deny` drops it. `tracked` and `changed_paths` list the files on
+  `main` and the files a proposal changes.
 - `check` compares a document on disk with its sidecar hash. The pristine
   is a cache: opening the store rebuilds it from the log when they differ.
 - `stage_move` moves a block, named by its first and last line ID, as
