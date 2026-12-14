@@ -1035,6 +1035,28 @@ impl Store {
         Ok(())
     }
 
+    /// The files tracked on `main`, sorted.
+    pub fn tracked(&self) -> Result<Vec<String>> {
+        let txn = self.txn()?;
+        let main = open_channel(&txn, Channel::Main)?;
+        self.files_alive_on(&txn, &[main])
+    }
+
+    /// The files proposal `p`'s patches change or add, sorted: the files
+    /// to write once it is approved.
+    pub fn changed_paths(&self, p: ProposalId) -> Result<Vec<String>> {
+        let touched = self.files_touched(&self.proposal(p)?.patches)?;
+        let txn = self.txn()?;
+        let channel = open_channel(&txn, Channel::Proposal(p))?;
+        let mut paths = Vec::new();
+        for path in self.files_alive_on(&txn, &[channel])? {
+            if touched.contains(&file_key_in(&txn, &path)?) {
+                paths.push(path);
+            }
+        }
+        Ok(paths)
+    }
+
     /// The files in the shared tree of paths that are alive on any of
     /// `channels`, sorted.
     fn files_alive_on(
