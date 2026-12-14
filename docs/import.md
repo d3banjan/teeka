@@ -33,7 +33,7 @@ flowchart LR
    the source's commit, its set of uncommitted files, or any file outside
    the commit changed since the plan, apply refuses and asks for a new
    plan. Two open imports can't add the same path, or both create the
-   same new folder: approve or deny the first. Apply
+   same new folder: approve or deny (`teeka deny`) the first. Apply
    stages every file at once, one patch per file: if it fails or is
    stopped, the proposal holds none of them. It refuses files that could not
    sit on disk beside the workspace's and every open proposal's: two names

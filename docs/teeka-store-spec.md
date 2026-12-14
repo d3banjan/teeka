@@ -252,8 +252,8 @@ flowchart LR
 ```
 
 4. **Import.** `teeka-cli` links the store and becomes GPL-3.0. Verbs:
-   `import plan`, `import apply`, `approve`, `write`, `status`. The store gains
-   `stage_new` (a new file on a proposal). See [import.md](import.md).
+   `import plan`, `import apply`, `approve`, `deny`, `write`, `status`. The
+   store gains `stage_new` (a new file on a proposal). See [import.md](import.md).
    Write-side work syncs first with the benchmark findings and the marker
    work (see AGENTS.md).
 5. **Read side.** Terminal-friendly verbs for digging into decisions:
@@ -269,7 +269,7 @@ above and come back when a use needs them:
 - Merge rules R1 to R4 and the scratch-channel approve (import is one
   writer; a stale proposal is refused, as now).
 - The verbs `edit`, `insert`, `swap`, `reorder`, `propose`, `review`,
-  `deny`, `reindex`, and `approve --max-behind N`.
+  `reindex`, and `approve --max-behind N`.
 - Per-machine log files and proposal-ID prefixes (import runs on one
   machine).
 
