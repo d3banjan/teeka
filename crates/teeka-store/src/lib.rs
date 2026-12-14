@@ -45,6 +45,10 @@ pub enum Error {
     NotTracked(String),
     #[error("the log names patch {} but its change file is not here (yet)", .0.to_base32())]
     MissingChange(Hash),
+    #[error("{0} on disk is not the approved text")]
+    NotBaked(String),
+    #[error("unreadable sidecar for {0}")]
+    BadSidecar(String),
     #[error("a proposal needs an intent")]
     NoIntent,
     #[error("no open proposal {0}")]
@@ -105,6 +109,25 @@ impl Channel {
             Channel::Proposal(p) => format!("p/{p}"),
         }
     }
+}
+
+/// How a document on disk compares with what teeka last wrote or read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HashCheck {
+    /// The file is the approved text.
+    Clean,
+    /// The file is what teeka last wrote, but newer approved text is
+    /// waiting to be written.
+    Unbaked,
+    /// The file was changed without teeka.
+    External,
+    /// The file is gone.
+    Missing,
+}
+
+/// The hash a sidecar keeps of a document's bytes.
+fn file_hash(bytes: &[u8]) -> String {
+    format!("blake3:{}", blake3::hash(bytes).to_hex())
 }
 
 /// A proposal's number, shown as `p<n>`. Numbers are never reused.
@@ -406,6 +429,7 @@ impl Store {
         drop(channel);
         self.append_log(&[hash])?;
         txn.commit().map_err(pijul)?;
+        self.write_sidecar(path, text.as_bytes())?;
         Ok(hash)
     }
 
@@ -414,6 +438,8 @@ impl Store {
     /// when the text is unchanged.
     pub fn record_external(&mut self, path: &str, text: &str) -> Result<Option<Hash>> {
         if self.render(path, Channel::Main)?.text() == text {
+            // Nothing to record, but the file now holds this text.
+            self.write_sidecar(path, text.as_bytes())?;
             return Ok(None);
         }
         let txn = self.txn()?;
@@ -432,7 +458,71 @@ impl Store {
         drop(channel);
         self.append_log(&[hash])?;
         txn.commit().map_err(pijul)?;
+        self.write_sidecar(path, text.as_bytes())?;
         Ok(Some(hash))
+    }
+
+    /// Compare `path` on disk with the hash in its sidecar, and with the
+    /// approved text. Every command runs this first.
+    pub fn check(&self, path: &str) -> Result<HashCheck> {
+        check_path(path)?;
+        let expected = self.read_sidecar(path)?;
+        let bytes = match std::fs::read(self.root.join(path)) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashCheck::Missing),
+            Err(e) => return Err(e.into()),
+        };
+        if file_hash(&bytes) != expected {
+            return Ok(HashCheck::External);
+        }
+        let approved = self.render(path, Channel::Main)?.text();
+        Ok(if approved.as_bytes() == bytes {
+            HashCheck::Clean
+        } else {
+            HashCheck::Unbaked
+        })
+    }
+
+    /// Record that `path` on disk now holds the approved text, after the
+    /// CLI wrote it. Fails with [`Error::NotBaked`] if it does not.
+    pub fn baked(&mut self, path: &str) -> Result<()> {
+        check_path(path)?;
+        let approved = self.render(path, Channel::Main)?.text();
+        let bytes = std::fs::read(self.root.join(path))?;
+        if bytes != approved.as_bytes() {
+            return Err(Error::NotBaked(path.into()));
+        }
+        self.write_sidecar(path, &bytes)
+    }
+
+    fn sidecar_path(&self, path: &str) -> PathBuf {
+        self.root.join(STORE_DIR).join("sidecars").join(path)
+    }
+
+    /// The file hash in `path`'s sidecar: front matter with one `hash` key.
+    /// Refs and the pointer index will join it later.
+    fn read_sidecar(&self, path: &str) -> Result<String> {
+        let text = match std::fs::read_to_string(self.sidecar_path(path)) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Error::NotTracked(path.into()));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        text.strip_prefix("---\n")
+            .and_then(|t| t.split("\n---").next())
+            .and_then(|fm| fm.lines().find_map(|l| l.strip_prefix("hash: ")))
+            .map(str::to_string)
+            .ok_or_else(|| Error::BadSidecar(path.into()))
+    }
+
+    fn write_sidecar(&self, path: &str, bytes: &[u8]) -> Result<()> {
+        let file = self.sidecar_path(path);
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let text = format!("---\nhash: {}\n---\n", file_hash(bytes));
+        write_durably(&file, text.as_bytes())
     }
 
     /// Open a proposal forked from `main`. Every patch staged on it carries
