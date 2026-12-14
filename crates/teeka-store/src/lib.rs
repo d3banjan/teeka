@@ -41,6 +41,8 @@ pub enum Error {
     AlreadyTracked(String),
     #[error("{0} is not tracked")]
     NotTracked(String),
+    #[error("not a patch hash in .teeka/log: {0:?}")]
+    BadLog(String),
     #[error("{path} has {count} conflicts on {channel}")]
     Conflicted {
         path: String,
@@ -155,6 +157,7 @@ impl Store {
         let channel = open_channel(&txn, Channel::Main)?;
         let hash = self.record(&txn, &channel, path, text, "track", "track")?;
         drop(channel);
+        self.append_log(&[hash])?;
         txn.commit().map_err(pijul)?;
         Ok(hash)
     }
@@ -170,8 +173,48 @@ impl Store {
         let channel = open_channel(&txn, Channel::Main)?;
         let hash = self.record(&txn, &channel, path, text, "external edit", "external")?;
         drop(channel);
+        self.append_log(&[hash])?;
         txn.commit().map_err(pijul)?;
         Ok(Some(hash))
+    }
+
+    /// Hashes of the approved patches, in the order they were applied to
+    /// `main`. With the change files, this is the truth the pristine is
+    /// rebuilt from. A last line without its newline is an append that was
+    /// cut short, and is not part of the log.
+    pub fn log(&self) -> Result<Vec<Hash>> {
+        let text = match std::fs::read_to_string(self.log_path()) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let complete = &text[..text.rfind('\n').map_or(0, |i| i + 1)];
+        complete
+            .lines()
+            .map(|l| Hash::from_base32(l.as_bytes()).ok_or_else(|| Error::BadLog(l.into())))
+            .collect()
+    }
+
+    fn log_path(&self) -> PathBuf {
+        self.root.join(STORE_DIR).join("log")
+    }
+
+    /// Append patches being applied to `main`, before the transaction that
+    /// applies them commits. Their change files are saved by then, so if the
+    /// commit never happens the log is ahead of the pristine and the patch
+    /// is applied when the pristine is rebuilt; the other order would leave
+    /// a patch on `main` that the log, and so every rebuild, drops.
+    ///
+    /// The log is rewritten and renamed into place, so it never holds part
+    /// of a line; a torn tail from before is dropped.
+    fn append_log(&self, hashes: &[Hash]) -> Result<()> {
+        let lines: String = self
+            .log()?
+            .iter()
+            .chain(hashes)
+            .map(|h| h.to_base32() + "\n")
+            .collect();
+        write_durably(&self.log_path(), lines.as_bytes())
     }
 
     /// Every live line of `path` on `at`, in order, with its permanent ID.
@@ -405,6 +448,28 @@ pub fn markdown_heading(line: &str) -> Option<u8> {
     let after = &rest[level..];
     ((1..=6).contains(&level) && (after.is_empty() || after.starts_with([' ', '\t'])))
         .then_some(level as u8)
+}
+
+/// Replace `path` with `bytes` so that a crash or power loss leaves either
+/// the old file or the new one: write a temporary file beside it, flush it
+/// to disk, rename it into place, then flush the directory entry. Names
+/// starting with `.teeka` are never document paths, so the temporary name
+/// cannot clash with one.
+fn write_durably(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_default();
+    let tmp = path.with_file_name(format!(".teeka-tmp.{name}"));
+    let mut file = std::fs::File::create(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    if let Some(dir) = path.parent() {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
 }
 
 fn open_channel(txn: &ArcTxn<Txn>, at: Channel) -> Result<ChannelRef<Txn>> {
