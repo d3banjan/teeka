@@ -619,13 +619,7 @@ impl Store {
         let at = Channel::Proposal(p);
         let r = self.render(path, at)?;
         let pos = |id: &LineId| r.lines.iter().position(|(l, _)| l == id);
-        let bad = || Error::BadBlock(format!("{}..={}", block.start(), block.end()));
-        let (Some(first), Some(last)) = (pos(block.start()), pos(block.end())) else {
-            return Err(bad());
-        };
-        if first > last {
-            return Err(bad());
-        }
+        let (first, last) = locate(&r, &block)?;
         let dest = match before {
             Some(id) => pos(id).ok_or_else(|| Error::BadBlock(format!("before {id}")))?,
             None => r.lines.len(),
@@ -711,6 +705,46 @@ impl Store {
         self.write_proposal(&proposal)?;
         txn.commit().map_err(pijul)?;
         Ok([out, inn])
+    }
+
+    /// Swap the lines `a` and `b` of `path` on proposal `p`; the order the
+    /// two blocks are given in does not matter. Neighbouring blocks take
+    /// one move (the later block goes before the earlier one); others take
+    /// two (the later block goes where the earlier one was, then the
+    /// earlier block goes where the later one was). Lines between them
+    /// keep their IDs. Returns the patches, two per move.
+    ///
+    /// Both blocks are checked before anything is recorded, so a refused
+    /// swap leaves the proposal as it was.
+    pub fn stage_swap(
+        &mut self,
+        p: ProposalId,
+        path: &str,
+        a: RangeInclusive<LineId>,
+        b: RangeInclusive<LineId>,
+    ) -> Result<Vec<Hash>> {
+        let r = self.render(path, Channel::Proposal(p))?;
+        let (pa, pb) = (locate(&r, &a)?, locate(&r, &b)?);
+        let ((x, px), (y, py)) = if pa.0 < pb.0 {
+            ((a, pa), (b, pb))
+        } else {
+            ((b, pb), (a, pa))
+        };
+        if px.1 >= py.0 {
+            return Err(Error::BadBlock(format!(
+                "{}..={} overlaps {}..={}",
+                x.start(),
+                x.end(),
+                y.start(),
+                y.end()
+            )));
+        }
+        let mut patches = Vec::from(self.stage_move(p, path, y.clone(), Some(x.start()))?);
+        if px.1 + 1 != py.0 {
+            let after_y = r.lines.get(py.1 + 1).map(|(id, _)| id.clone());
+            patches.extend(self.stage_move(p, path, x, after_y.as_ref())?);
+        }
+        Ok(patches)
     }
 
     /// Approve proposal `p`: apply its patches to `main` in order, log
@@ -1333,6 +1367,20 @@ impl StoreView {
     /// move into this document. Pass it to the core's `resolve`.
     pub fn moves(&self) -> &MoveMap {
         &self.moves
+    }
+}
+
+/// Where `block` sits in `r`: the indices of its first and last line, if
+/// both are live there and in that order.
+fn locate(r: &Rendered, block: &RangeInclusive<LineId>) -> Result<(usize, usize)> {
+    let pos = |id: &LineId| r.lines.iter().position(|(l, _)| l == id);
+    match (pos(block.start()), pos(block.end())) {
+        (Some(first), Some(last)) if first <= last => Ok((first, last)),
+        _ => Err(Error::BadBlock(format!(
+            "{}..={}",
+            block.start(),
+            block.end()
+        ))),
     }
 }
 

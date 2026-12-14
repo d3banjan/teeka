@@ -294,3 +294,81 @@ fn every_section_of_a_spaced_markdown_file_can_move_anywhere() {
         }
     }
 }
+
+const THREE: &str = "# Report
+## Rivers
+The river rose two metres.
+## Roads
+Roads closed at noon.
+## Power
+Most homes have power again.
+";
+
+fn section(r: &Rendered, heading: &str, body: &str) -> std::ops::RangeInclusive<LineId> {
+    id(r, heading)..=id(r, body)
+}
+
+#[test]
+fn a_swap_of_neighbours_is_one_move_and_of_others_two() {
+    let ws = tempfile::tempdir().unwrap();
+    let mut store = Store::open(ws.path()).unwrap();
+    store.track("report.md", THREE).unwrap();
+
+    let p = store.open_proposal("Roads before rivers").unwrap();
+    let r = store.render("report.md", Channel::Proposal(p)).unwrap();
+    let rivers = section(&r, "## Rivers", "The river rose two metres.");
+    let roads = section(&r, "## Roads", "Roads closed at noon.");
+    // Either order names the same swap.
+    assert_eq!(
+        store
+            .stage_swap(p, "report.md", roads, rivers)
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        store
+            .render("report.md", Channel::Proposal(p))
+            .unwrap()
+            .text(),
+        "# Report\n## Roads\nRoads closed at noon.\n## Rivers\nThe river rose two metres.\n## Power\nMost homes have power again.\n"
+    );
+
+    let q = store.open_proposal("Power before rivers").unwrap();
+    let r = store.render("report.md", Channel::Proposal(q)).unwrap();
+    let rivers = section(&r, "## Rivers", "The river rose two metres.");
+    let power = section(&r, "## Power", "Most homes have power again.");
+    assert_eq!(
+        store
+            .stage_swap(q, "report.md", rivers, power)
+            .unwrap()
+            .len(),
+        4
+    );
+    assert_eq!(
+        store
+            .render("report.md", Channel::Proposal(q))
+            .unwrap()
+            .text(),
+        "# Report\n## Power\nMost homes have power again.\n## Roads\nRoads closed at noon.\n## Rivers\nThe river rose two metres.\n"
+    );
+    // Roads did not move, so it keeps its IDs.
+    let after = store.render("report.md", Channel::Proposal(q)).unwrap();
+    assert_eq!(id(&r, "## Roads"), id(&after, "## Roads"));
+}
+
+#[test]
+fn overlapping_blocks_cannot_be_swapped() {
+    let ws = tempfile::tempdir().unwrap();
+    let mut store = Store::open(ws.path()).unwrap();
+    store.track("report.md", THREE).unwrap();
+    let p = store.open_proposal("Swap").unwrap();
+    let r = store.render("report.md", Channel::Proposal(p)).unwrap();
+    let a = section(&r, "## Rivers", "## Roads");
+    let b = section(&r, "## Roads", "Roads closed at noon.");
+    assert!(matches!(
+        store.stage_swap(p, "report.md", a, b),
+        Err(teeka_store::Error::BadBlock(_))
+    ));
+    assert!(store.proposal(p).unwrap().patches.is_empty());
+}
