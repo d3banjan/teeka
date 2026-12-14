@@ -53,7 +53,7 @@ pub enum Error {
     NoIntent,
     #[error("no open proposal {0}")]
     NoProposal(ProposalId),
-    #[error("main moved since {0} was opened; merging is not supported yet")]
+    #[error("a file {0} changes was changed since it was opened; merging is not supported yet")]
     NeedsMerge(ProposalId),
     #[error("unreadable proposal file for {0}")]
     BadProposal(ProposalId),
@@ -582,9 +582,10 @@ impl Store {
     }
 
     /// Approve proposal `p`: apply its patches to `main` in order, log
-    /// them, and close the proposal. Only a fast-forward for now: if `main`
-    /// moved since the proposal was opened, this fails with
-    /// [`Error::NeedsMerge`] and changes nothing.
+    /// them, and close the proposal. There is no merging yet: if a patch
+    /// approved since the proposal was opened touched any file the proposal
+    /// changes, this fails with [`Error::NeedsMerge`] and changes nothing.
+    /// Patches on other files do not get in the way.
     ///
     /// The truth is written before the pristine commits: first the log,
     /// then the proposal file is removed. A crash between the two leaves a
@@ -593,7 +594,10 @@ impl Store {
     /// next open rebuilds.
     pub fn approve(&mut self, p: ProposalId) -> Result<Vec<Hash>> {
         let proposal = self.proposal(p)?;
-        if self.log()?.len() != proposal.base {
+        let log = self.log()?;
+        let since = log.get(proposal.base..).ok_or(Error::BadProposal(p))?;
+        let ours = self.files_touched(&proposal.patches)?;
+        if !self.files_touched(since)?.is_disjoint(&ours) {
             return Err(Error::NeedsMerge(p));
         }
         let txn = self.txn()?;
@@ -622,6 +626,25 @@ impl Store {
         std::fs::remove_file(self.proposal_path(p))?;
         txn.commit().map_err(pijul)?;
         Ok(())
+    }
+
+    /// The files `patches` change, each named by the vertex that stands
+    /// for the file (as [`Store::file_key`] gives it).
+    fn files_touched(&self, patches: &[Hash]) -> Result<HashSet<(Hash, ChangePosition)>> {
+        let mut files = HashSet::new();
+        for &hash in patches {
+            let change = self.changes.get_change(&hash)?;
+            for hunk in &change.changes {
+                for atom in hunk.iter() {
+                    let inode = match atom {
+                        Atom::NewVertex(v) => v.inode,
+                        Atom::EdgeMap(e) => e.inode,
+                    };
+                    files.insert((inode.change.unwrap_or(hash), inode.pos));
+                }
+            }
+        }
+        Ok(files)
     }
 
     fn drop_proposal_channel(&self, txn: &ArcTxn<Txn>, p: ProposalId) -> Result<()> {

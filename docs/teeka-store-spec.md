@@ -145,8 +145,9 @@ Built from the command, so the ID map is exact.
 
 1. Fork a scratch channel from `main`.
 2. Apply the proposal's patches to it in order.
-3. If `main` moved since the proposal was opened, this is a merge. Render with
-   conflict blocks, and run the merge rules.
+3. If a patch approved since the proposal was opened touched a file the
+   proposal changes, this is a merge (patches on other files are not).
+   Render with conflict blocks, and run the merge rules.
 4. If no review items remain: record a `resolve` patch for anything the rules
    changed, apply the proposal's patches plus that patch to `main`, append them
    to `log`, update sidecars, and drop both channels.
@@ -209,7 +210,8 @@ Each step is one PR.
    `LineGraph`), `render`. Tests: stable IDs, tombstones, unknown IDs. The CLI
    does not link it yet.
 2. **Proposals and hash check.** Proposal channels, `stage_text`, `approve`
-   without merging (fast-forward only), `deny`, `log`, sidecar hash and
+   without merging (refused when a file the proposal changes was approved
+   since it was opened; other files don't block it), `deny`, `log`, sidecar hash and
    Merkle, `check`, pristine rebuild from `log`, and a rebuildable
    per-document cache of known line IDs, so `view` stops reading every patch.
 3. **Moves.** `stage_move`, `stage_swap`, `stage_reorder` with two records per
@@ -220,3 +222,5 @@ Each step is one PR.
 5. **CLI wiring.** `teeka-cli` links the store and becomes GPL-3.0; verbs
    `edit`, `insert`, `swap`, `reorder`, `propose`, `review`, `approve`,
    `deny`, `reindex`, `status`, with the JSON output from the CLI spec.
+   `approve --max-behind N` (off by default) refuses a proposal that more
+   than N approvals have passed since it was opened, on any document.
