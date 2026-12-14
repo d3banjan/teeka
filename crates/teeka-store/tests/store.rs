@@ -184,3 +184,34 @@ mod view {
         assert_eq!(markdown_heading("    # code"), None);
     }
 }
+
+#[test]
+fn paths_must_stay_inside_the_workspace() {
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::write(ws.path().join("escape.md"), "mine\n").unwrap();
+    let mut store = Store::open(ws.path()).unwrap();
+    for bad in [
+        "../../escape.md",
+        "notes/../../x.md",
+        "/etc/x.md",
+        "./a.md",
+        "",
+        "notes//a.md",
+        ".teeka/log",
+        ".teeka",
+        "notes/.teeka-tmp.a.md",
+        "C:/x.md",
+        "notes/a.md:stream",
+    ] {
+        assert!(
+            matches!(store.track(bad, DOC), Err(teeka_store::Error::BadPath(_))),
+            "{bad:?}"
+        );
+    }
+    store.track("notes/a.md", DOC).unwrap();
+    // Nothing the store wrote landed on the user's file.
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("escape.md")).unwrap(),
+        "mine\n"
+    );
+}
