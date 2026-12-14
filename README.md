@@ -51,7 +51,13 @@ Two library crates exist so far.
   approved since the proposal was opened; `deny` drops it.
 - `check` compares a document on disk with its sidecar hash. The pristine
   is a cache: opening the store rebuilds it from the log when they differ.
-- Moves and merge rules come next; the design and build order are in
+- `stage_move` moves a block, named by its first and last line ID, as
+  two patches: a pure delete, then a pure insert whose metadata maps each
+  old line ID to its new one. `stage_swap` swaps two blocks with one or two
+  moves; `stage_reorder` puts blocks in a given order, moving only those
+  outside the longest run already in order. `view(..).moves()` collects
+  the maps, so `resolve` reports a moved section as `moved`.
+- Merge rules come next; the design and build order are in
   [docs/teeka-store-spec.md](docs/teeka-store-spec.md).
 
 ### How quote re-anchoring works
