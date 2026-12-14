@@ -41,7 +41,7 @@ fn an_edit_inside_a_section_counts_its_changed_lines() {
 
     let r = resolve(&rivers, &v1, &MoveMap::new(), &opts);
     assert_eq!(r.status, PointerStatus::Changed);
-    assert_eq!((r.removed, r.added, r.unknown), (1, 1, 0));
+    assert_eq!((r.changed, r.removed, r.added, r.unknown), (1, 0, 0, 0));
     assert_eq!(r.lines, Some(3..6), "shifted down by the inserted line");
 
     let p = resolve(&power, &v1, &MoveMap::new(), &opts);

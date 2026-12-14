@@ -143,7 +143,7 @@ fn edits_elsewhere_leave_it_unchanged() {
 }
 
 #[test]
-fn rewritten_line_counts_as_removed_and_added() {
+fn rewritten_line_counts_as_changed() {
     let mut d = Doc::new(TEXT);
     let p = section_at(&d.view(), d.find("## Flood")).unwrap();
     d.rewrite(
@@ -156,7 +156,8 @@ fn rewritten_line_counts_as_removed_and_added() {
     );
     let r = resolve(&p, &d.view(), &MoveMap::new(), &opts());
     assert_eq!(r.status, PointerStatus::Changed);
-    assert_eq!((r.removed, r.added), (1, 2));
+    // The rewrite pairs the old line with its replacement; the insert is new.
+    assert_eq!((r.changed, r.removed, r.added), (1, 0, 1));
     assert!(r.is_stale());
 }
 
@@ -191,7 +192,7 @@ fn tombstoned_and_unknown_lines_are_told_apart() {
     let p = section_at(&d.view(), d.find("## Flood")).unwrap();
     d.delete(d.find("Crews closed the bridge."));
     let r = resolve(&p, &d.view(), &MoveMap::new(), &opts());
-    assert_eq!((r.removed, r.unknown), (1, 0));
+    assert_eq!((r.changed, r.removed, r.unknown), (0, 1, 0));
 
     // The same pointer against a different document: every ID is unknown.
     let other = Doc::new("# Other\nUnrelated.");
@@ -350,7 +351,9 @@ impl Rng {
 }
 
 /// Random inserts, rewrites and deletes outside the target section never
-/// stale it; the same edits inside are counted exactly.
+/// stale it; the same edits inside are counted exactly. A changed line is
+/// one removed line paired with one added line in the same place, so
+/// `changed` moves lines out of both counts and never more than both have.
 #[test]
 fn random_edits_are_counted_exactly() {
     let mut rng = Rng(0x5ec7_1015);
@@ -358,6 +361,8 @@ fn random_edits_are_counted_exactly() {
         let mut d = Doc::new(TEXT);
         let p = section_at(&d.view(), d.find("## Flood")).unwrap();
         let (mut removed, mut added) = (0, 0);
+        // Replacements of original lines: each must pair with its old line.
+        let mut rewrites = Vec::new();
         for _ in 0..1 + rng.below(6) {
             let start = d.lines.iter().position(|l| l.id == p.heading).unwrap();
             let end = start
@@ -384,6 +389,7 @@ fn random_edits_are_counted_exactly() {
                     if inside && original {
                         removed += 1;
                         added += 1;
+                        rewrites.push(d.lines[i].id.clone());
                     }
                 }
                 _ => {
@@ -395,7 +401,17 @@ fn random_edits_are_counted_exactly() {
             }
         }
         let r = resolve(&p, &d.view(), &MoveMap::new(), &opts());
-        assert_eq!((r.removed, r.added), (removed, added), "case {case}");
+        assert_eq!(
+            (r.removed + r.changed, r.added + r.changed),
+            (removed, added),
+            "case {case}"
+        );
+        // Replacements still in place are changed lines. Other pairs may be
+        // a delete next to an unrelated insert, so this is a lower bound.
+        let kept = rewrites
+            .iter()
+            .filter(|id| d.lines.iter().any(|l| &l.id == *id));
+        assert!(r.changed >= kept.count(), "case {case}");
         let expect = if removed + added == 0 {
             PointerStatus::Unchanged
         } else {

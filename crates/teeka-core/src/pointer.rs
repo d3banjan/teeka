@@ -10,8 +10,10 @@
 //! A pointer names a **section**: it is anchored on the heading's line ID,
 //! with the first body line as a fallback, and runs to the next heading of
 //! the same or a higher level. A quote selector can narrow it to a phrase.
-//! Partial staleness is reported as counts of lines removed from and added
-//! to the section since it was anchored.
+//! Partial staleness is reported as counts of lines changed, removed and
+//! added since the section was anchored. A changed line is a line rewritten
+//! in place: pijul tombstones the old line and adds a new one, and the two
+//! are paired when they sit between the same surviving neighbours.
 
 use crate::anchor::{self, Options, Resolution, TextAnchor, TextQuoteSelector};
 use serde::{Deserialize, Serialize};
@@ -317,12 +319,18 @@ pub struct SectionResolution {
     /// Line indices of the section in the current view.
     pub lines: Option<Range<usize>>,
     pub anchored_by: Option<AnchoredBy>,
-    /// Anchored lines no longer in the section.
+    /// Anchored lines rewritten in place: each is a tombstoned line paired
+    /// with a new line between the same surviving neighbours. The pairing
+    /// is by place, not content, so a deleted line with an unrelated line
+    /// inserted where it was also counts as changed.
+    pub changed: usize,
+    /// Anchored lines no longer in the section, other than the `changed` ones.
     pub removed: usize,
     /// Of `removed`, lines the store has never seen in this document (as
     /// opposed to tombstoned or moved out): a sign of a wrong document or store.
     pub unknown: usize,
-    /// Lines in the section now that were not there when it was anchored.
+    /// Lines in the section now that were not there when it was anchored,
+    /// other than the replacements counted in `changed`.
     pub added: usize,
     pub quote: Option<QuoteMatch>,
 }
@@ -360,6 +368,7 @@ pub fn resolve<G: LineGraph + ?Sized>(
             status: PointerStatus::Orphaned,
             lines: None,
             anchored_by: None,
+            changed: 0,
             removed: p.lines.len(),
             unknown: p
                 .lines
@@ -385,6 +394,8 @@ pub fn resolve<G: LineGraph + ?Sized>(
         .filter(|id| position(view, id).is_none_or(|i| !range.contains(&i)))
         .count();
     let added = range.len().saturating_sub(p.lines.len() - removed);
+    let changed = rewritten(&now, view, &range);
+    let (removed, added) = (removed - changed, added - changed);
 
     let quote = p.quote.as_ref().map(|q| {
         let found = anchor::find_quote(&text(view, range.clone()), q, 0, opts);
@@ -394,7 +405,7 @@ pub fn resolve<G: LineGraph + ?Sized>(
         }
     });
     let quote_ok = quote.as_ref().is_none_or(|q| q.exact);
-    let status = if removed > 0 || added > 0 || !quote_ok {
+    let status = if changed + removed + added > 0 || !quote_ok {
         PointerStatus::Changed
     } else if moved {
         PointerStatus::Moved
@@ -405,11 +416,40 @@ pub fn resolve<G: LineGraph + ?Sized>(
         status,
         lines: Some(range),
         anchored_by: Some(by),
+        changed,
         removed,
         unknown,
         added,
         quote,
     }
+}
+
+/// How many anchored lines were rewritten in place. Lines are grouped by
+/// the gap between surviving anchored lines they fall in; within a gap,
+/// each tombstoned anchored line pairs with one new line of the section.
+fn rewritten<G: LineGraph + ?Sized>(now: &[&LineId], view: &G, range: &Range<usize>) -> usize {
+    let mut gone: HashMap<usize, usize> = HashMap::new();
+    let mut kept = 0;
+    for id in now {
+        match view.state(id) {
+            LineState::Alive(i) if range.contains(&i) => kept += 1,
+            LineState::Tombstoned => *gone.entry(kept).or_default() += 1,
+            _ => {} // moved out of the section, or never seen
+        }
+    }
+    let anchored: HashSet<&LineId> = now.iter().copied().collect();
+    let mut fresh: HashMap<usize, usize> = HashMap::new();
+    let mut kept = 0;
+    for line in &view.lines()[range.clone()] {
+        if anchored.contains(&line.id) {
+            kept += 1;
+        } else {
+            *fresh.entry(kept).or_default() += 1;
+        }
+    }
+    gone.iter()
+        .map(|(gap, n)| (*n).min(fresh.get(gap).copied().unwrap_or(0)))
+        .sum()
 }
 
 /// Why a ref is flagged; names match the CLI's JSON `flagged[].reason`.
