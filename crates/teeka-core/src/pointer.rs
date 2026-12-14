@@ -13,7 +13,9 @@
 //! fallback finds the body, and a new heading in the old one's place (right
 //! above the body, right below the line that sat above the old heading) is
 //! taken as the rename; the section then ends by the new heading's level.
-//! A quote selector can narrow it to a phrase.
+//! Otherwise the heading was deleted and the body merged into the section
+//! above, which sees it as added lines. A quote selector can narrow it to a
+//! phrase.
 //! Partial staleness is reported as counts of lines changed, removed and
 //! added since the section was anchored. A changed line is a line rewritten
 //! in place: pijul tombstones the old line and adds a new one, and the two
@@ -302,6 +304,11 @@ pub enum PointerStatus {
     Moved,
     /// The section is found, but lines were removed or added, or the quote changed.
     Changed,
+    /// The heading was deleted, so the body now belongs to the section
+    /// above (or, if it was the first heading, to the text before any
+    /// heading). Every anchored line counts as removed from this section,
+    /// so edits made to the body at the same time are not counted.
+    Merged,
     /// Neither the heading nor the first body line survives.
     Orphaned,
 }
@@ -350,7 +357,7 @@ impl SectionResolution {
     pub fn is_stale(&self) -> bool {
         matches!(
             self.status,
-            PointerStatus::Changed | PointerStatus::Orphaned
+            PointerStatus::Changed | PointerStatus::Merged | PointerStatus::Orphaned
         )
     }
 }
@@ -421,8 +428,14 @@ pub fn resolve<G: LineGraph + ?Sized>(
         .filter(|id| position(view, id).is_none_or(|i| !range.contains(&i)))
         .count();
     let added = range.len().saturating_sub(p.lines.len() - removed);
-    let changed = rewritten(&now, view, &range);
-    let (removed, added) = (removed - changed, added - changed);
+    // Without its heading, the body belongs to the section above.
+    let merged = by == AnchoredBy::FirstBody;
+    let (changed, removed, added) = if merged {
+        (0, p.lines.len(), 0)
+    } else {
+        let changed = rewritten(&now, view, &range);
+        (changed, removed - changed, added - changed)
+    };
 
     let quote = p.quote.as_ref().map(|q| {
         let found = anchor::find_quote(&text(view, range.clone()), q, 0, opts);
@@ -432,7 +445,9 @@ pub fn resolve<G: LineGraph + ?Sized>(
         }
     });
     let quote_ok = quote.as_ref().is_none_or(|q| q.exact);
-    let status = if changed + removed + added > 0 || !quote_ok {
+    let status = if merged {
+        PointerStatus::Merged
+    } else if changed + removed + added > 0 || !quote_ok {
         PointerStatus::Changed
     } else if moved {
         PointerStatus::Moved

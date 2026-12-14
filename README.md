@@ -25,7 +25,8 @@ Two library crates exist so far.
   - `MoveMap` is the old-to-new ID map that move, swap and reorder patches
     carry in their `teeka` metadata. Pijul records a move as delete plus
     insert, so without it a moved section looks deleted.
-  - `resolve` returns `unchanged`, `moved`, `changed` or `orphaned`, with
+  - `resolve` returns `unchanged`, `moved`, `changed`, `merged` (heading
+    deleted, body now in the section above) or `orphaned`, with
     counts of lines changed in place, removed from and added to the section.
     A rewritten line counts once as changed, not as removed plus added.
   - `check_ref` checks a ref (section plus source span) and returns the CLI's
