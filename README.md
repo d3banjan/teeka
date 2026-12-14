@@ -17,7 +17,8 @@ Two library crates exist so far.
 - `pointer`: section pointers over permanent line IDs.
   - A pointer is anchored on the section heading's line ID, falls back to the
     first body line, and runs to the next heading of the same or a higher
-    level. A quote selector can narrow it to a phrase.
+    level. A renamed heading counts as a changed line of its own section.
+    A quote selector can narrow it to a phrase.
   - `LineGraph` is the store's view of a document: live lines in order, and
     whether an ID is alive, tombstoned or unknown. `teeka-store` implements
     it with pijul-core; `DocView` is an in-memory version.

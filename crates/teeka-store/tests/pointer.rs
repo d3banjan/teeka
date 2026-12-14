@@ -49,7 +49,7 @@ fn an_edit_inside_a_section_counts_its_changed_lines() {
 }
 
 #[test]
-fn a_renamed_heading_falls_back_to_the_first_body_line() {
+fn a_renamed_heading_is_a_change_inside_its_section() {
     let ws = tempfile::tempdir().unwrap();
     let mut store = Store::open(ws.path()).unwrap();
     store.track("report.md", DOC).unwrap();
@@ -59,12 +59,12 @@ fn a_renamed_heading_falls_back_to_the_first_body_line() {
     store
         .record_external("report.md", &DOC.replace("## Rivers", "## Floods"))
         .unwrap();
-    let r = resolve(&rivers, &view(&store), &MoveMap::new(), &Options::default());
-    assert_eq!(r.anchored_by, Some(AnchoredBy::FirstBody));
-    // The section now starts at its first body line, so the old heading
-    // counts as removed and the new one falls outside it.
+    let v1 = view(&store);
+    let r = resolve(&rivers, &v1, &MoveMap::new(), &Options::default());
+    assert_eq!(r.anchored_by, Some(AnchoredBy::RenamedHeading));
     assert_eq!(r.status, PointerStatus::Changed);
-    assert_eq!((r.removed, r.added), (1, 0));
+    assert_eq!(v1.lines()[r.lines.unwrap().start].text, "## Floods");
+    assert_eq!((r.changed, r.removed, r.added), (1, 0, 0));
 }
 
 /// Repeated boilerplate is where quote anchors go wrong: their pattern

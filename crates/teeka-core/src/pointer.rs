@@ -9,7 +9,11 @@
 //!
 //! A pointer names a **section**: it is anchored on the heading's line ID,
 //! with the first body line as a fallback, and runs to the next heading of
-//! the same or a higher level. A quote selector can narrow it to a phrase.
+//! the same or a higher level. A renamed heading is a new line, so the
+//! fallback finds the body, and a new heading in the old one's place (right
+//! above the body, right below the line that sat above the old heading) is
+//! taken as the rename; the section then ends by the new heading's level.
+//! A quote selector can narrow it to a phrase.
 //! Partial staleness is reported as counts of lines changed, removed and
 //! added since the section was anchored. A changed line is a line rewritten
 //! in place: pijul tombstones the old line and adds a new one, and the two
@@ -183,6 +187,10 @@ pub struct SectionPointer {
     pub level: u8,
     /// Fallback anchor if the heading line is gone.
     pub first_body: Option<LineId>,
+    /// The line just above the heading, if any. When the heading is gone,
+    /// a new heading between this line and the first body line means it
+    /// was renamed.
+    pub before: Option<LineId>,
     /// Every line of the section when it was anchored, heading included.
     pub lines: Vec<LineId>,
     /// A phrase inside the section; its context is taken within the section text.
@@ -233,6 +241,7 @@ pub fn section_at<G: LineGraph + ?Sized>(
             .get(at + 1)
             .filter(|_| at + 1 < end)
             .map(|l| l.id.clone()),
+        before: at.checked_sub(1).map(|i| lines[i].id.clone()),
         lines: lines[at..end].iter().map(|l| l.id.clone()).collect(),
         quote: None,
     })
@@ -302,6 +311,8 @@ pub enum PointerStatus {
 pub enum AnchoredBy {
     Heading,
     FirstBody,
+    /// Found by the first body line, with a new heading in the old one's place.
+    RenamedHeading,
 }
 
 /// Where a quote inside the section is now.
@@ -382,7 +393,23 @@ pub fn resolve<G: LineGraph + ?Sized>(
             }),
         };
     };
-    let range = start..section_end(view, start, p.level);
+    // A heading rewritten in place leaves a new heading exactly where the
+    // old one was: right above the first body line and right below the line
+    // that used to sit above the old heading (or first, if nothing did).
+    let renamed = by == AnchoredBy::FirstBody
+        && start > 0
+        && view.lines()[start - 1].heading.is_some()
+        && match &p.before {
+            None => start == 1,
+            Some(b) => start >= 2 && position(view, moves.follow(b).0) == Some(start - 2),
+        };
+    let (start, level, by) = if renamed {
+        let level = view.lines()[start - 1].heading.unwrap_or(p.level);
+        (start - 1, level, AnchoredBy::RenamedHeading)
+    } else {
+        (start, p.level, by)
+    };
+    let range = start..section_end(view, start, level);
 
     let now: Vec<&LineId> = p.lines.iter().map(|id| moves.follow(id).0).collect();
     let unknown = now
