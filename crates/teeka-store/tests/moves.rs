@@ -1,0 +1,120 @@
+//! Moves: built from the command as a delete then an insert, with a map
+//! from each moved line's old ID to its new one.
+
+use pijul_core::changestore::ChangeStore;
+use pijul_core::changestore::filesystem::FileSystem;
+use pijul_core::pristine::Base32;
+use teeka_core::pointer::LineId;
+use teeka_store::{Channel, Rendered, STORE_DIR, Store};
+
+const DOC: &str = "# Report
+Opening line.
+## Rivers
+The river rose two metres.
+Roads closed at noon.
+## Power
+Most homes have power again.
+";
+
+fn id(r: &Rendered, text: &str) -> LineId {
+    r.lines.iter().find(|(_, l)| l == text).unwrap().0.clone()
+}
+
+fn metadata(ws: &std::path::Path, hash: &pijul_core::Hash) -> serde_json::Value {
+    let changes = FileSystem::from_changes(ws.join(STORE_DIR).join("changes"), 1);
+    let change = changes.get_change(hash).unwrap();
+    serde_json::from_slice(&change.hashed.metadata).unwrap()
+}
+
+#[test]
+fn a_move_is_a_delete_then_an_insert_with_an_id_map() {
+    let ws = tempfile::tempdir().unwrap();
+    let mut store = Store::open(ws.path()).unwrap();
+    store.track("report.md", DOC).unwrap();
+    let p = store.open_proposal("Put power first").unwrap();
+    let before = store.render("report.md", Channel::Proposal(p)).unwrap();
+    let block = id(&before, "## Power")..=id(&before, "Most homes have power again.");
+
+    let [out, inn] = store
+        .stage_move(p, "report.md", block, Some(&id(&before, "## Rivers")))
+        .unwrap();
+
+    let after = store.render("report.md", Channel::Proposal(p)).unwrap();
+    assert_eq!(
+        after.text(),
+        "# Report\nOpening line.\n## Power\nMost homes have power again.\n## Rivers\nThe river rose two metres.\nRoads closed at noon.\n"
+    );
+    // Lines that did not move keep their IDs; moved lines are new lines
+    // of the insert patch.
+    for kept in ["# Report", "## Rivers", "Roads closed at noon."] {
+        assert_eq!(id(&before, kept), id(&after, kept));
+    }
+    assert_eq!(id(&after, "## Power").change, inn.to_base32());
+
+    let out_meta = metadata(ws.path(), &out);
+    assert_eq!(out_meta["teeka"]["kind"], "move-out");
+    assert_eq!(out_meta["teeka"]["commit"], p.to_string());
+    let inn_meta = metadata(ws.path(), &inn);
+    assert_eq!(inn_meta["teeka"]["kind"], "move-in");
+    // The map pairs each old ID with the offset of its copy in this patch.
+    let map: Vec<(String, u64)> = serde_json::from_value(inn_meta["teeka"]["map"].clone()).unwrap();
+    let expected: Vec<(String, u64)> = ["## Power", "Most homes have power again."]
+        .iter()
+        .map(|t| {
+            let old = id(&before, t);
+            (old.to_string(), id(&after, t).offset)
+        })
+        .collect();
+    assert_eq!(map, expected);
+    assert_eq!(store.proposal(p).unwrap().patches, [out, inn]);
+}
+
+#[test]
+fn a_block_can_move_to_the_end_and_a_bad_block_is_refused() {
+    let ws = tempfile::tempdir().unwrap();
+    let mut store = Store::open(ws.path()).unwrap();
+    store.track("report.md", DOC).unwrap();
+    let p = store.open_proposal("Rivers last").unwrap();
+    let r = store.render("report.md", Channel::Proposal(p)).unwrap();
+    let rivers = id(&r, "## Rivers")..=id(&r, "Roads closed at noon.");
+
+    store
+        .stage_move(p, "report.md", rivers.clone(), None)
+        .unwrap();
+    assert_eq!(
+        store
+            .render("report.md", Channel::Proposal(p))
+            .unwrap()
+            .text(),
+        "# Report\nOpening line.\n## Power\nMost homes have power again.\n## Rivers\nThe river rose two metres.\nRoads closed at noon.\n"
+    );
+    // The old IDs are gone from the proposal now.
+    assert!(matches!(
+        store.stage_move(p, "report.md", rivers, None),
+        Err(teeka_store::Error::BadBlock(_))
+    ));
+}
+
+#[test]
+fn a_move_keeps_a_missing_final_newline_unless_the_last_line_moves() {
+    for (doc, block, before, expected) in [
+        // To the end: the old last line gains a newline (a rewrite), and
+        // the moved line ends the file without one, as the file did.
+        ("a\nb", 0, None, "b\na"),
+        // The last line moves up: the line now last already had a newline.
+        ("a\nb", 1, Some(0), "b\na\n"),
+    ] {
+        let ws = tempfile::tempdir().unwrap();
+        let mut store = Store::open(ws.path()).unwrap();
+        store.track("d.md", doc).unwrap();
+        let p = store.open_proposal("Move").unwrap();
+        let r = store.render("d.md", Channel::Proposal(p)).unwrap();
+        let line = r.lines[block].0.clone();
+        let dest = before.map(|i: usize| r.lines[i].0.clone());
+        store
+            .stage_move(p, "d.md", line.clone()..=line, dest.as_ref())
+            .unwrap();
+        let after = store.render("d.md", Channel::Proposal(p)).unwrap();
+        assert_eq!(after.text(), expected, "{doc:?}");
+    }
+}
