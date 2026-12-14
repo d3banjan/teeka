@@ -46,8 +46,9 @@ Two library crates exist so far.
   ones the document never had, from a per-document cache of known IDs.
   `markdown_heading` marks Markdown headings.
 - `open_proposal` forks a proposal from the approved state with its
-  intent; `stage_text` records patches on it; `approve` fast-forwards them
-  onto the approved state and `.teeka/log`; `deny` drops it.
+  intent; `stage_text` records patches on it; `approve` moves them
+  onto the approved state and `.teeka/log`, unless a file it changes was
+  approved since the proposal was opened; `deny` drops it.
 - `check` compares a document on disk with its sidecar hash. The pristine
   is a cache: opening the store rebuilds it from the log when they differ.
 - Moves and merge rules come next; the design and build order are in

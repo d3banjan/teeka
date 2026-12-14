@@ -213,3 +213,54 @@ fn a_proposal_left_behind_after_its_patches_were_logged_is_closed_on_open() {
         "# Notes\nfirst\nsecond, fixed\n"
     );
 }
+
+#[test]
+fn a_proposal_on_another_document_is_approved_after_main_moved() {
+    let (_ws, mut store) = store_with_doc();
+    store.track("b.md", "# B\nbee\n").unwrap();
+    let p1 = store.open_proposal("Fix notes").unwrap();
+    store
+        .stage_text(p1, "notes.md", "# Notes\nfirst\nsecond, fixed\n")
+        .unwrap();
+    let p2 = store.open_proposal("Typo in b").unwrap();
+    let b2 = store
+        .stage_text(p2, "b.md", "# B\nbees\n")
+        .unwrap()
+        .unwrap();
+    store.approve(p1).unwrap();
+
+    // Nothing approved since p2's base touched b.md.
+    assert_eq!(store.approve(p2).unwrap(), [b2]);
+    assert_eq!(
+        store.render("b.md", Channel::Main).unwrap().text(),
+        "# B\nbees\n"
+    );
+    assert_eq!(
+        store.render("notes.md", Channel::Main).unwrap().text(),
+        "# Notes\nfirst\nsecond, fixed\n"
+    );
+    assert_eq!(store.log().unwrap().last(), Some(&b2));
+}
+
+#[test]
+fn a_proposal_whose_document_changed_since_its_base_needs_a_merge() {
+    let (_ws, mut store) = store_with_doc();
+    store.track("b.md", "# B\nbee\n").unwrap();
+    let p1 = store.open_proposal("Fix notes").unwrap();
+    store
+        .stage_text(p1, "notes.md", "# Notes\nfirst\n")
+        .unwrap();
+    let p2 = store.open_proposal("Notes and b").unwrap();
+    store.stage_text(p2, "b.md", "# B\nbees\n").unwrap();
+    store
+        .stage_text(p2, "notes.md", "# Notes\nsecond\n")
+        .unwrap();
+    store.approve(p1).unwrap();
+
+    // p2 also edits notes.md, which p1 changed after p2 was opened.
+    assert!(matches!(store.approve(p2), Err(Error::NeedsMerge(_))));
+    assert_eq!(
+        store.render("b.md", Channel::Main).unwrap().text(),
+        "# B\nbee\n"
+    );
+}
