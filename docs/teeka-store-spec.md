@@ -81,17 +81,19 @@ impl Store {
     pub fn track(&mut self, path: &str, text: &str) -> Result<Hash>;
 
     // Reading
-    pub fn view(&self, path: &str, at: Channel) -> Result<StoreView>; // impl LineGraph
-    pub fn moves(&self, path: &str, at: Channel) -> Result<MoveMap>;  // from nouns
+    pub fn view(&self, path: &str, at: Channel) -> Result<StoreView>; // impl LineGraph,
+                                                       // .moves() -> &MoveMap
     pub fn render(&self, path: &str, at: Channel) -> Result<Rendered>; // text + conflict blocks
 
     // Proposals
     pub fn open_proposal(&mut self, intent: &str) -> Result<ProposalId>;
     pub fn stage_text(&mut self, p: ProposalId, path: &str, new_text: &str) -> Result<Hash>;
     pub fn stage_move(&mut self, p: ProposalId, path: &str,
-                      block: Range<LineId>, before: Option<LineId>) -> Result<[Hash; 2]>;
-    pub fn stage_swap(…) -> Result<Vec<Hash>>;
-    pub fn stage_reorder(…) -> Result<Vec<Hash>>;
+                      block: RangeInclusive<LineId>, before: Option<&LineId>) -> Result<[Hash; 2]>;
+    pub fn stage_swap(&mut self, p: ProposalId, path: &str,
+                      a: RangeInclusive<LineId>, b: RangeInclusive<LineId>) -> Result<Vec<Hash>>;
+    pub fn stage_reorder(&mut self, p: ProposalId, path: &str,
+                         blocks: &[RangeInclusive<LineId>]) -> Result<Vec<Hash>>;
     pub fn approve(&mut self, p: ProposalId) -> Result<ApproveReport>;
     pub fn deny(&mut self, p: ProposalId) -> Result<()>;
 
@@ -119,9 +121,9 @@ impl Store {
   `new_text`, with the default line separator. Used by `edit`, `insert`, and
   `teeka edit` in `$EDITOR` (diff of the saved pending file).
 - Every patch gets `{"teeka": {"kind": "edit" | "move-out" | "move-in" |
-  "external" | "resolve", "commit": "<proposal id>"}}`. The noun is merged
-  into whatever pijul already put in `metadata` (`replaces`, `root`), never
-  overwritten.
+  "external" | "resolve", "commit": "<proposal id>"}}`. Pijul only fills
+  `metadata` itself when amending (`replaces`, `root`); if the store ever
+  amends, the noun is merged into that JSON, never written over it.
 - Timestamps come from the clock. Message = the proposal's intent.
 
 ## Moves, swaps and reorders
@@ -130,15 +132,28 @@ Built from the command, so the ID map is exact.
 
 - **Two records per move.** Record one patch that deletes the block
   (`move-out`, listing the old IDs), then one that inserts the same text at
-  the destination (`move-in`, carrying the map). Because each record is a
-  pure delete or a pure insert, pijul's diff cannot pick a different block as
-  "moved", as a text diff of a reorder can. Neither patch needs any
-  hand-built hunk.
+  the destination (`move-in`, carrying the map). The move-in is built by
+  hand: one new vertex holding exactly the block's bytes, with the line
+  before the destination (or the file's start) as up context and the line
+  at it (if any) as down context. A diff of the file would be a pure insert
+  too, but beside equal lines (blank lines) it may reuse a line, split the
+  insert or place it a line off. The move-out is a pure delete from a
+  diff; beside an equal line it may take that line instead of the block's
+  own, which changes no text and leaves the map right.
+- A file without a final newline gains one when the block holds its last
+  line; when the block goes to the end, the old last line is rewritten to
+  gain a newline and the file still ends without one.
 - The `move-in` patch cannot name its own hash before it is hashed, so the map
   stores new lines as self-relative offsets: `"map": [["<old id>", <offset>], …]`.
-  `moves()` turns them into `LineId { change: <that patch's hash>, offset }`.
-- `swap(a, b)` = move `b` before `a`. `reorder(order)` = keep the longest run
-  already in order and move each other block, so k moves make 2k patches.
+  `view(..).moves()` turns them into `LineId { change: <that patch's hash>, offset }`,
+  and the per-document cache keeps them with the known IDs.
+- A block is an inclusive range of line IDs, first to last. Headings are
+  for views; the store never names a block by its title.
+- `swap(a, b)`: neighbouring blocks take one move (the later before the
+  earlier); others take two, so the lines between them keep their IDs.
+  `reorder(blocks)` = keep the longest run already in order and move each
+  other block to just after the block that should precede it, so k moves
+  make 2k patches. Both check every block before recording anything.
 - All of them stay inside one commit, which is the unit of approval.
 
 ## Approving and merging
@@ -215,7 +230,7 @@ Each step is one PR.
    Merkle, `check`, pristine rebuild from `log`, and a rebuildable
    per-document cache of known line IDs, so `view` stops reading every patch.
 3. **Moves.** `stage_move`, `stage_swap`, `stage_reorder` with two records per
-   move; noun merging into pijul's metadata; `moves()` builds the `MoveMap`.
+   move; the view's `moves()` builds the `MoveMap` and the cache keeps it.
    Tests through `teeka_core::pointer::resolve`.
 4. **Merge rules.** `teeka-core::merge` (Apache) with R1 to R4; store-side
    inputs and the scratch-channel approve; the 11 ported scenarios.
