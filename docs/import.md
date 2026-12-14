@@ -41,7 +41,8 @@ flowchart LR
    file where another path needs a folder.
 4. **Approve** with `teeka approve`, as for any other change. The files are
    written then, read-only like every approved file. Approve never writes
-   through a symlink.
+   through a symlink. If it stops partway after approving, `teeka write`
+   writes the rest.
 
 teeka never calls a model, so marking is not part of import. Apply prints
 the next steps, and marking runs when the person starts it.

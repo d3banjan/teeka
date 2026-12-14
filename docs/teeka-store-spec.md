@@ -252,7 +252,7 @@ flowchart LR
 ```
 
 4. **Import.** `teeka-cli` links the store and becomes GPL-3.0. Verbs:
-   `import plan`, `import apply`, `approve`, `status`. The store gains
+   `import plan`, `import apply`, `approve`, `write`, `status`. The store gains
    `stage_new` (a new file on a proposal). See [import.md](import.md).
    Write-side work syncs first with the benchmark findings and the marker
    work (see AGENTS.md).

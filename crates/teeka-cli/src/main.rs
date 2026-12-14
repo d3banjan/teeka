@@ -1,6 +1,6 @@
 //! `teeka reanchor`: re-anchor a stream of cases, one JSON object per line.
-//! `teeka import`: see [`teeka_cli::import`]; `teeka approve` and
-//! `teeka status`: see [`teeka_cli::workspace`].
+//! `teeka import`: see [`teeka_cli::import`]; `teeka approve`,
+//! `teeka write` and `teeka status`: see [`teeka_cli::workspace`].
 //!
 //! Input line (field names follow teeka-bench's `spans.jsonl`):
 //!
@@ -87,6 +87,7 @@ const USAGE: &str = "usage:
   teeka import plan SOURCE --into DIR
   teeka import apply ID
   teeka approve PROPOSAL
+  teeka write
   teeka status";
 
 /// `teeka import ...`, run in the current directory as the workspace.
@@ -151,6 +152,13 @@ fn approve(p: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// `teeka write`: write approved files not on disk yet.
+fn write() -> Result<(), String> {
+    let written = teeka_cli::workspace::write(Path::new("."))?;
+    println!("wrote {} files, read-only", written.len());
+    Ok(())
+}
+
 /// `teeka status`: open proposals, then files not as approved.
 fn status() -> Result<(), String> {
     use teeka_cli::workspace::FileState;
@@ -177,6 +185,7 @@ fn main() -> ExitCode {
         ["reanchor"] => run(),
         ["import", rest @ ..] => import(rest),
         ["approve", p] => approve(p),
+        ["write"] => write(),
         ["status"] => status(),
         _ => {
             eprintln!("{USAGE}");

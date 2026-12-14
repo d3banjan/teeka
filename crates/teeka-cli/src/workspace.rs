@@ -1,6 +1,6 @@
-//! `teeka approve` and `teeka status`: the verbs import needs besides its
-//! own. Approved files are written here, read-only; the store never
-//! writes them.
+//! `teeka approve`, `teeka write` and `teeka status`: the verbs import
+//! needs besides its own. Approved files are written here, read-only; the
+//! store never writes them.
 
 use std::path::{Path, PathBuf};
 pub use teeka_store::HashCheck as FileState;
@@ -131,9 +131,76 @@ pub fn approve(workspace: &Path, p: ProposalId) -> Result<Vec<String>, String> {
         for (_, tmp, _) in &staged {
             remove_temp(tmp);
         }
-        return Err(format!("{e}; {p} is approved"));
+        return Err(format!(
+            "{e}; {p} is approved: run `teeka write` to write the rest"
+        ));
     }
     Ok(paths)
+}
+
+/// `teeka write`: write every approved file that is not on disk yet, or
+/// is still what teeka wrote before a newer approval, and record the hash
+/// of one that holds the approved text but has none recorded (all after
+/// an approve that stopped partway). Any other file changed outside teeka
+/// is left alone; `teeka status` shows it. Returns the files written. A
+/// file that cannot be written is reported after the rest are written.
+pub fn write(workspace: &Path) -> Result<Vec<String>, String> {
+    let mut store = Store::open(workspace).map_err(|e| e.to_string())?;
+    let mut written = Vec::new();
+    // A file that cannot be written does not stop the rest: every failure
+    // is reported at the end.
+    let mut failed = Vec::new();
+    for path in store.tracked().map_err(|e| e.to_string())? {
+        match write_one(&mut store, workspace, &path) {
+            Ok(true) => written.push(path),
+            Ok(false) => {}
+            Err(e) => failed.push(format!("{path}: {e}")),
+        }
+    }
+    if failed.is_empty() {
+        return Ok(written);
+    }
+    Err(format!(
+        "wrote {} files; could not write {}:\n{}",
+        written.len(),
+        failed.len(),
+        failed.join("\n")
+    ))
+}
+
+/// Write `path` if it needs it; `false` if it is clean or changed outside
+/// teeka.
+fn write_one(store: &mut Store, workspace: &Path, path: &str) -> Result<bool, String> {
+    let state = store.check(path).map_err(|e| e.to_string())?;
+    if state == FileState::Clean {
+        return Ok(false);
+    }
+    crate::import::no_symlinks(workspace, Path::new(path))?;
+    let text = store
+        .render(path, Channel::Main)
+        .map_err(|e| e.to_string())?
+        .text();
+    let file = workspace.join(path);
+    let before = bytes(&file).map_err(|e| e.to_string())?;
+    // A changed file is left alone, unless it is the approved text: an
+    // approve that stopped after moving it into place, before recording
+    // its hash.
+    if state == FileState::External && before.as_deref() != Some(text.as_bytes()) {
+        return Ok(false);
+    }
+    let tmp = temp_path(&file);
+    create_read_only(&tmp, text.as_bytes()).map_err(|e| e.to_string())?;
+    // Saved since it was checked: keep that save, not ours.
+    if bytes(&file).ok().as_ref() != Some(&before) {
+        remove_temp(&tmp);
+        return Err("changed outside teeka during write; left as it is".into());
+    }
+    if let Err(e) = move_into_place(&tmp, &file) {
+        remove_temp(&tmp);
+        return Err(e.to_string());
+    }
+    store.baked(path).map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 /// Where a file is written before it is moved into place: beside it, under
