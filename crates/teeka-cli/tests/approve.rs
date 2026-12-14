@@ -1,0 +1,223 @@
+//! `teeka approve` writes the approved files, read-only; `teeka status`
+//! shows what waits and what changed outside teeka.
+
+use teeka_cli::workspace::{self, FileState};
+use teeka_store::{HashCheck, Store};
+
+fn proposal_with_new_note(ws: &std::path::Path) -> teeka_store::ProposalId {
+    let mut store = Store::open(ws).unwrap();
+    let p = store.open_proposal("Import demo@1234567").unwrap();
+    store
+        .stage_new(p, "projects/demo/notes.md", "# Notes\nfirst\n")
+        .unwrap();
+    p
+}
+
+#[test]
+fn approve_writes_the_files_read_only_and_status_is_then_clean() {
+    let ws = tempfile::tempdir().unwrap();
+    let p = proposal_with_new_note(ws.path());
+
+    let status = workspace::status(ws.path()).unwrap();
+    assert_eq!(status.proposals.len(), 1);
+    assert_eq!(status.proposals[0].0, p);
+    assert_eq!(status.proposals[0].1, "Import demo@1234567");
+    assert!(status.files.is_empty());
+
+    assert_eq!(
+        workspace::approve(ws.path(), p).unwrap(),
+        ["projects/demo/notes.md"]
+    );
+    let file = ws.path().join("projects/demo/notes.md");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "# Notes\nfirst\n");
+    assert!(std::fs::metadata(&file).unwrap().permissions().readonly());
+    let store = Store::open(ws.path()).unwrap();
+    assert_eq!(
+        store.check("projects/demo/notes.md").unwrap(),
+        HashCheck::Clean
+    );
+    let status = workspace::status(ws.path()).unwrap();
+    assert!(status.proposals.is_empty() && status.files.is_empty());
+}
+
+#[test]
+fn status_shows_a_file_changed_outside_teeka() {
+    let ws = tempfile::tempdir().unwrap();
+    let p = proposal_with_new_note(ws.path());
+    workspace::approve(ws.path(), p).unwrap();
+    let file = ws.path().join("projects/demo/notes.md");
+    let mut perms = std::fs::metadata(&file).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    std::fs::set_permissions(&file, perms).unwrap();
+    std::fs::write(&file, "edited by hand\n").unwrap();
+
+    let status = workspace::status(ws.path()).unwrap();
+    assert_eq!(
+        status.files,
+        [("projects/demo/notes.md".to_string(), FileState::External)]
+    );
+}
+
+#[test]
+fn approve_refuses_to_overwrite_a_file_teeka_does_not_know() {
+    let ws = tempfile::tempdir().unwrap();
+    let p = proposal_with_new_note(ws.path());
+    let file = ws.path().join("projects/demo/notes.md");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "someone else's\n").unwrap();
+
+    let err = workspace::approve(ws.path(), p).unwrap_err();
+    assert!(err.contains("projects/demo/notes.md"), "{err}");
+    // Nothing was approved, and the file is as it was.
+    let store = Store::open(ws.path()).unwrap();
+    assert_eq!(store.proposals().unwrap(), [p]);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "someone else's\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn approve_refuses_to_write_through_a_symlink() {
+    let ws = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let p = proposal_with_new_note(ws.path());
+    std::os::unix::fs::symlink(outside.path(), ws.path().join("projects")).unwrap();
+
+    let err = workspace::approve(ws.path(), p).unwrap_err();
+    assert!(err.contains("symlink"), "{err}");
+    // Nothing was approved, and nothing was written outside the workspace.
+    let store = Store::open(ws.path()).unwrap();
+    assert_eq!(store.proposals().unwrap(), [p]);
+    assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn a_failed_write_approves_nothing() {
+    let ws = tempfile::tempdir().unwrap();
+    let mut store = Store::open(ws.path()).unwrap();
+    let p = store.open_proposal("Import demo@1234567").unwrap();
+    store.stage_new(p, "projects/demo/a.md", "first\n").unwrap();
+    store
+        .stage_new(p, "projects/demo/b.md", "second\n")
+        .unwrap();
+    drop(store);
+    // Something in the way of writing b.md, which the checks before
+    // approving can't see.
+    std::fs::create_dir_all(ws.path().join("projects/demo/.teeka-new.b.md/x")).unwrap();
+
+    assert!(workspace::approve(ws.path(), p).is_err());
+    let store = Store::open(ws.path()).unwrap();
+    assert_eq!(store.proposals().unwrap(), [p]);
+    assert!(store.tracked().unwrap().is_empty());
+    assert!(!ws.path().join("projects/demo/a.md").exists());
+    assert!(!ws.path().join("projects/demo/.teeka-new.a.md").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn approve_never_writes_through_a_file_left_at_its_temp_path() {
+    let ws = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("victim.md");
+    std::fs::write(&target, "keep me\n").unwrap();
+    let p = proposal_with_new_note(ws.path());
+    let dir = ws.path().join("projects/demo");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::os::unix::fs::symlink(&target, dir.join(".teeka-new.notes.md")).unwrap();
+
+    assert!(workspace::approve(ws.path(), p).is_err());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep me\n");
+    // What was there is left alone, and nothing was approved.
+    assert!(
+        std::fs::symlink_metadata(dir.join(".teeka-new.notes.md"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    let store = Store::open(ws.path()).unwrap();
+    assert_eq!(store.proposals().unwrap(), [p]);
+}
+
+#[test]
+fn a_document_named_like_an_old_temp_file_is_approved_too() {
+    let ws = tempfile::tempdir().unwrap();
+    let mut store = Store::open(ws.path()).unwrap();
+    let p = store.open_proposal("Import demo@1234567").unwrap();
+    store.stage_new(p, "notes/foo.md", "foo\n").unwrap();
+    store
+        .stage_new(p, "notes/.foo.md.teeka-new", "dot\n")
+        .unwrap();
+    drop(store);
+
+    workspace::approve(ws.path(), p).unwrap();
+    let read = |p: &str| std::fs::read_to_string(ws.path().join(p)).unwrap();
+    assert_eq!(read("notes/foo.md"), "foo\n");
+    assert_eq!(read("notes/.foo.md.teeka-new"), "dot\n");
+}
+
+#[test]
+fn a_file_in_the_way_of_a_temp_file_is_named_and_kept() {
+    let ws = tempfile::tempdir().unwrap();
+    let p = proposal_with_new_note(ws.path());
+    let dir = ws.path().join("projects/demo");
+    std::fs::create_dir_all(&dir).unwrap();
+    // Left by a killed approve, or put there by someone: not teeka's to
+    // delete.
+    let tmp = dir.join(".teeka-new.notes.md");
+    std::fs::write(&tmp, "half written").unwrap();
+
+    let err = workspace::approve(ws.path(), p).unwrap_err();
+    assert!(
+        err.contains(".teeka-new.notes.md") && err.contains("remove"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read_to_string(&tmp).unwrap(), "half written");
+    assert_eq!(Store::open(ws.path()).unwrap().proposals().unwrap(), [p]);
+
+    // Once it is removed, approve goes through.
+    std::fs::remove_file(&tmp).unwrap();
+    workspace::approve(ws.path(), p).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.join("notes.md")).unwrap(),
+        "# Notes\nfirst\n"
+    );
+}
+
+#[test]
+fn every_file_in_the_way_is_named_at_once() {
+    let ws = tempfile::tempdir().unwrap();
+    let mut store = Store::open(ws.path()).unwrap();
+    let p = store.open_proposal("Import demo@1234567").unwrap();
+    for name in ["a", "b", "c"] {
+        store
+            .stage_new(p, &format!("projects/demo/{name}.md"), "x\n")
+            .unwrap();
+    }
+    drop(store);
+    let dir = ws.path().join("projects/demo");
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["a", "b", "c"] {
+        std::fs::write(dir.join(format!(".teeka-new.{name}.md")), "left").unwrap();
+    }
+    let err = workspace::approve(ws.path(), p).unwrap_err();
+    for name in ["a", "b", "c"] {
+        assert!(err.contains(&format!(".teeka-new.{name}.md")), "{err}");
+    }
+    assert_eq!(Store::open(ws.path()).unwrap().proposals().unwrap(), [p]);
+}
+
+#[test]
+fn a_note_with_a_long_name_is_approved() {
+    let ws = tempfile::tempdir().unwrap();
+    // Too long to take the `.teeka-new.` prefix.
+    let name = format!("projects/demo/{}.md", "n".repeat(250));
+    let mut store = Store::open(ws.path()).unwrap();
+    let p = store.open_proposal("Import demo@1234567").unwrap();
+    store.stage_new(p, &name, "long\n").unwrap();
+    drop(store);
+    workspace::approve(ws.path(), p).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join(&name)).unwrap(),
+        "long\n"
+    );
+}
