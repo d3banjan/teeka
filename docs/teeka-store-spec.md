@@ -232,10 +232,41 @@ Each step is one PR.
 3. **Moves.** `stage_move`, `stage_swap`, `stage_reorder` with two records per
    move; the view's `moves()` builds the `MoveMap` and the cache keeps it.
    Tests through `teeka_core::pointer::resolve`.
-4. **Merge rules.** `teeka-core::merge` (Apache) with R1 to R4; store-side
-   inputs and the scratch-channel approve; the 11 ported scenarios.
-5. **CLI wiring.** `teeka-cli` links the store and becomes GPL-3.0; verbs
-   `edit`, `insert`, `swap`, `reorder`, `propose`, `review`, `approve`,
-   `deny`, `reindex`, `status`, with the JSON output from the CLI spec.
-   `approve --max-behind N` (off by default) refuses a proposal that more
-   than N approvals have passed since it was opened, on any document.
+The write side comes first, and only what `teeka import` needs: the
+benchmark work shapes the importer, the importer builds out the write side
+(starting with the lean-mining notes), and a benchmark then runs on teeka
+itself.
+
+```mermaid
+flowchart LR
+  B[benchmark findings<br/>markers, grep-friendly raw, span citation] --> I[teeka import<br/>step 4]
+  I --> W[write side, built out by importing lean-mining]
+  W --> R[read side: find, show, refs<br/>step 5]
+  R --> T[benchmark with teeka:<br/>public sets imported read-only,<br/>teeka find vs rg]
+```
+
+4. **Import.** `teeka-cli` links the store and becomes GPL-3.0. Verbs:
+   `import plan`, `import apply`, `approve`, `status`. The store gains
+   `stage_new` (a new file on a proposal). See [import.md](import.md).
+   Write-side work syncs first with the benchmark findings and the marker
+   work (see AGENTS.md).
+5. **Read side.** Terminal-friendly verbs for digging into decisions:
+   `find` (fed by markers from the marker plugin), `show`, `refs`, with
+   grep-friendly output and exact line spans, built on what the write side
+   writes.
+6. **Benchmark with teeka.** The public sets imported as read-only
+   workspaces; `teeka find` compared with plain `rg`.
+
+Cut for now, because import does not need them. They stay in the design
+above and come back when a use needs them:
+
+- Merge rules R1 to R4 and the scratch-channel approve (import is one
+  writer; a stale proposal is refused, as now).
+- The verbs `edit`, `insert`, `swap`, `reorder`, `propose`, `review`,
+  `deny`, `reindex`, and `approve --max-behind N`.
+- Per-machine log files and proposal-ID prefixes (import runs on one
+  machine).
+
+Later: link notes to code symbols and their uses, which needs a code index
+(an LSP or tree-sitter). Until then only notes are entities, and code is
+cited by commit and path.
