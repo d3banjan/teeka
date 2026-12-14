@@ -8,11 +8,11 @@
 //! The store never writes the user's documents. It records text it is
 //! given, one file at a time, through an in-memory working copy.
 
-use pijul_core::change::{Atom, Change, ChangeHeader};
+use pijul_core::change::{Atom, Change, ChangeHeader, Hunk, Local, NewVertex};
 use pijul_core::changestore::ChangeStore;
 use pijul_core::changestore::filesystem::FileSystem;
 use pijul_core::pristine::sanakirja::{MutTxn0, Pristine};
-use pijul_core::pristine::{Base32, ChangePosition};
+use pijul_core::pristine::{Base32, ChangePosition, EdgeFlags, Position};
 use pijul_core::small_string::SmallString;
 use pijul_core::vertex_buffer::VertexBuffer;
 use pijul_core::working_copy::memory::Memory;
@@ -22,6 +22,7 @@ use pijul_core::{
 };
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use teeka_core::pointer::{Line, LineGraph, LineId, LineState};
 
@@ -49,6 +50,10 @@ pub enum Error {
     NotBaked(String),
     #[error("unreadable sidecar for {0}")]
     BadSidecar(String),
+    #[error("not a block of consecutive live lines here: {0}")]
+    BadBlock(String),
+    #[error("a move inserted {inserted} lines for {moved} moved ones")]
+    MoveMismatch { moved: usize, inserted: usize },
     #[error("a proposal needs an intent")]
     NoIntent,
     #[error("no open proposal {0}")]
@@ -424,6 +429,8 @@ impl Store {
                 message: "track",
                 kind: "track",
                 commit: None,
+                removes: &[],
+                moves: None,
             },
         )?;
         drop(channel);
@@ -453,6 +460,8 @@ impl Store {
                 message: "external edit",
                 kind: "external",
                 commit: None,
+                removes: &[],
+                moves: None,
             },
         )?;
         drop(channel);
@@ -570,6 +579,8 @@ impl Store {
                 message: &proposal.intent,
                 kind: "edit",
                 commit: Some(p),
+                removes: &[],
+                moves: None,
             },
         )?;
         drop(channel);
@@ -579,6 +590,125 @@ impl Store {
         self.write_proposal(&proposal)?;
         txn.commit().map_err(pijul)?;
         Ok(Some(hash))
+    }
+
+    /// Move the lines `block` (first to last, inclusive) of `path` on
+    /// proposal `p` to just before the line `before`, or to the end. This
+    /// records two patches: a `move-out` that only deletes the block, then
+    /// a `move-in` that only inserts the same text, carrying a map from
+    /// each old line ID to its new one. The insert is built from the
+    /// block itself, one new vertex at the destination, so it is exactly
+    /// the block whatever lines sit around it. The delete comes from a
+    /// diff: beside an equal line (a blank line, say) it may take that
+    /// line instead of the block's own; the text is the same, and the
+    /// map still leads each old ID to its copy.
+    ///
+    /// A file without a final newline gains one when the block holds its
+    /// last line. When the block goes to the end, the old last line gains
+    /// a newline, which rewrites it (it gets a new ID), and the file still
+    /// ends without one.
+    pub fn stage_move(
+        &mut self,
+        p: ProposalId,
+        path: &str,
+        block: RangeInclusive<LineId>,
+        before: Option<&LineId>,
+    ) -> Result<[Hash; 2]> {
+        let at = Channel::Proposal(p);
+        let r = self.render(path, at)?;
+        let pos = |id: &LineId| r.lines.iter().position(|(l, _)| l == id);
+        let bad = || Error::BadBlock(format!("{}..={}", block.start(), block.end()));
+        let (Some(first), Some(last)) = (pos(block.start()), pos(block.end())) else {
+            return Err(bad());
+        };
+        if first > last {
+            return Err(bad());
+        }
+        let dest = match before {
+            Some(id) => pos(id).ok_or_else(|| Error::BadBlock(format!("before {id}")))?,
+            None => r.lines.len(),
+        };
+        if (first..=last + 1).contains(&dest) {
+            return Err(Error::BadBlock(format!(
+                "{}..={} already sits there",
+                block.start(),
+                block.end()
+            )));
+        }
+        let moved: Vec<LineId> = r.lines[first..=last]
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect();
+        let texts: Vec<&str> = r.lines.iter().map(|(_, t)| t.as_str()).collect();
+        // A file without a final newline keeps it missing where it can. If
+        // the block holds the last line, the line now last already ends
+        // in a newline, so the file gains one. If the block goes to the
+        // end, the old last line needs a newline first (a rewrite, as for
+        // any edit that adds one), and the block ends the file without.
+        let holds_last = last + 1 == r.lines.len();
+        let out_newline = r.final_newline || holds_last || dest == r.lines.len();
+        let in_newline = r.final_newline || holds_last;
+        let without: Vec<&str> = [&texts[..first], &texts[last + 1..]].concat();
+        let insert_at = if dest > last {
+            dest - (last + 1 - first)
+        } else {
+            dest
+        };
+        let mut with = without.clone();
+        with.splice(insert_at..insert_at, texts[first..=last].iter().copied());
+        let join = |lines: &[&str], newline: bool| {
+            let mut t = lines.join("\n");
+            if newline && !lines.is_empty() {
+                t.push('\n');
+            }
+            t
+        };
+
+        let mut proposal = self.proposal(p)?;
+        let txn = self.txn()?;
+        let channel = open_channel(&txn, at)?;
+        let out = self.record(
+            &txn,
+            &channel,
+            path,
+            &join(&without, out_newline),
+            Meta {
+                message: &proposal.intent,
+                kind: "move-out",
+                commit: Some(p),
+                removes: &moved,
+                moves: None,
+            },
+        )?;
+        // The lines as the move-out left them, around the insert.
+        let around = self.render_in(&txn, &channel, path, at)?.lines;
+        let mut block = texts[first..=last].join("\n");
+        if in_newline || insert_at < without.len() {
+            block.push('\n');
+        }
+        let inn = self.record(
+            &txn,
+            &channel,
+            path,
+            &join(&with, in_newline),
+            Meta {
+                message: &proposal.intent,
+                kind: "move-in",
+                commit: Some(p),
+                removes: &[],
+                moves: Some(Placement {
+                    old: &moved,
+                    text: &block,
+                    around: &around,
+                    at: insert_at,
+                }),
+            },
+        )?;
+        drop(channel);
+        proposal.patches.extend([out, inn]);
+        self.write_proposal(&proposal)?;
+        txn.commit().map_err(pijul)?;
+        Ok([out, inn])
     }
 
     /// Approve proposal `p`: apply its patches to `main` in order, log
@@ -757,6 +887,18 @@ impl Store {
     pub fn render(&self, path: &str, at: Channel) -> Result<Rendered> {
         let txn = self.txn()?;
         let channel = open_channel(&txn, at)?;
+        self.render_in(&txn, &channel, path, at)
+    }
+
+    /// [`Store::render`] inside a transaction that may have recorded
+    /// patches not yet committed.
+    fn render_in(
+        &self,
+        txn: &ArcTxn<Txn>,
+        channel: &ChannelRef<Txn>,
+        path: &str,
+        at: Channel,
+    ) -> Result<Rendered> {
         let v0 = {
             let t = txn.read();
             let inode = pijul_core::fs::find_inode(&*t, path)
@@ -766,12 +908,12 @@ impl Store {
                 .ok_or_else(|| Error::NotTracked(path.into()))?
         };
         let mut out = Collect {
-            txn: &txn,
+            txn,
             lines: Vec::new(),
             final_newline: false,
             conflicts: 0,
         };
-        pijul_core::output::output_file(&self.changes, &txn, &channel, v0, &mut out)
+        pijul_core::output::output_file(&self.changes, txn, channel, v0, &mut out)
             .map_err(pijul)?;
         if out.conflicts > 0 {
             return Err(Error::Conflicted {
@@ -857,16 +999,7 @@ impl Store {
     /// The vertex that stands for `path` itself: the patch that added the
     /// file and the position in it. New lines of the file name it.
     fn file_key(&self, path: &str) -> Result<(Hash, ChangePosition)> {
-        let txn = self.txn()?;
-        let t = txn.read();
-        let inode =
-            pijul_core::fs::find_inode(&*t, path).map_err(|_| Error::NotTracked(path.into()))?;
-        let inode = *t
-            .get_inodes(&inode, None)
-            .map_err(pijul)?
-            .ok_or_else(|| Error::NotTracked(path.into()))?;
-        let change: Hash = (*t.get_external(&inode.change).map_err(pijul)?).into();
-        Ok((change, inode.pos))
+        file_key_in(&self.txn()?, path)
     }
 
     /// Add to `known` every line that one of `patches` added to `file`.
@@ -993,15 +1126,27 @@ impl Store {
             )
             .map_err(pijul)?;
         let rec = builder.finish();
-        let actions = rec
+        let mut updatables = rec.updatables;
+        let mut actions = rec
             .actions
             .into_iter()
             .map(|a| a.globalize(&*txn.read()).map_err(pijul))
             .collect::<Result<Vec<_>>>()?;
-        let contents = std::mem::take(&mut *rec.contents.lock());
+        let mut contents = std::mem::take(&mut *rec.contents.lock());
         let mut teeka = json!({ "kind": meta.kind });
         if let Some(p) = meta.commit {
             teeka["commit"] = p.to_string().into();
+        }
+        if !meta.removes.is_empty() {
+            teeka["lines"] = meta.removes.iter().map(|id| id.to_string()).collect();
+        }
+        if let Some(place) = meta.moves {
+            let file = file_key_in(txn, path)?;
+            let (hunk, text, map) = move_in(&place, &actions, file, path)?;
+            actions = vec![hunk];
+            contents = text;
+            updatables = Default::default();
+            teeka["map"] = map;
         }
         let metadata = serde_json::to_vec(&json!({ "teeka": teeka }))
             .expect("a JSON literal always serialises");
@@ -1027,11 +1172,106 @@ impl Store {
             channel,
             &change,
             &hash,
-            &rec.updatables,
+            &updatables,
         )
         .map_err(pijul)?;
         Ok(hash)
     }
+}
+
+/// A `move-in` patch's one hunk, its contents and its `map`.
+type MoveIn = (Hunk<Option<Hash>, Local>, Vec<u8>, serde_json::Value);
+
+/// The hunk, contents and `map` of a `move-in` patch, built from the
+/// block itself rather than taken from a text diff.
+///
+/// A diff of the file is pure insert, but beside equal lines (blank lines,
+/// say) it may reuse an existing line, split the insert or place it a line
+/// off. So the patch is one new vertex holding exactly the block's bytes,
+/// between the line before its place (or the file's start) and the line
+/// after it (if any), and each old ID maps to the line at the same place
+/// in the block. Only the text encoding is taken from the diff.
+fn move_in(
+    place: &Placement<'_>,
+    diffed: &[Hunk<Option<Hash>, Local>],
+    file: (Hash, ChangePosition),
+    path: &str,
+) -> Result<MoveIn> {
+    let mismatch = || Error::MoveMismatch {
+        moved: place.old.len(),
+        inserted: 0,
+    };
+    let encoding = diffed
+        .iter()
+        .find_map(|h| match h {
+            Hunk::Edit { encoding, .. } | Hunk::Replacement { encoding, .. } => {
+                Some(encoding.clone())
+            }
+            _ => None,
+        })
+        .ok_or_else(mismatch)?;
+    let at = |id: &LineId, offset: usize| -> Result<Position<Option<Hash>>> {
+        let hash = Hash::from_base32(id.change.as_bytes())
+            .ok_or_else(|| Error::BadBlock(id.to_string()))?;
+        Ok(Position {
+            change: Some(hash),
+            pos: ChangePosition((id.offset + offset as u64).into()),
+        })
+    };
+    let inode = Position {
+        change: Some(file.0),
+        pos: file.1,
+    };
+    // A line's end is right after its newline; every line before the
+    // block's place has one, since the move-out kept or added it.
+    let up = match place.at.checked_sub(1) {
+        None => inode,
+        Some(i) => {
+            let (id, text) = &place.around[i];
+            at(id, text.len() + 1)?
+        }
+    };
+    let down = match place.around.get(place.at) {
+        Some((id, _)) => vec![at(id, 0)?],
+        None => Vec::new(),
+    };
+    let mut contents = place.text.as_bytes().to_vec();
+    let mut offsets = Vec::new();
+    let mut offset = 0;
+    for line in contents.split_inclusive(|b| *b == b'\n') {
+        offsets.push(offset as u64);
+        offset += line.len();
+    }
+    if offsets.len() != place.old.len() {
+        return Err(Error::MoveMismatch {
+            moved: place.old.len(),
+            inserted: offsets.len(),
+        });
+    }
+    let end = contents.len();
+    contents.push(0);
+    let hunk = Hunk::Edit {
+        change: Atom::NewVertex(NewVertex {
+            up_context: vec![up],
+            down_context: down,
+            flag: EdgeFlags::BLOCK,
+            start: ChangePosition(0u64.into()),
+            end: ChangePosition((end as u64).into()),
+            inode,
+        }),
+        local: Local {
+            path: path.into(),
+            line: place.at + 1,
+        },
+        encoding,
+    };
+    let map = place
+        .old
+        .iter()
+        .zip(offsets)
+        .map(|(old, offset)| json!([old.to_string(), offset]))
+        .collect();
+    Ok((hunk, contents, map))
 }
 
 /// What a recorded patch says about itself: its header message, and the
@@ -1040,6 +1280,20 @@ struct Meta<'a> {
     message: &'a str,
     kind: &'a str,
     commit: Option<ProposalId>,
+    /// For a `move-out`: the IDs of the lines it removes.
+    removes: &'a [LineId],
+    /// For a `move-in`: where the moved lines go.
+    moves: Option<Placement<'a>>,
+}
+
+/// Where a `move-in` puts a block: the block's old IDs in order, its
+/// text, the live lines of the file just before the insert, and the index
+/// among them that the block's first line takes.
+struct Placement<'a> {
+    old: &'a [LineId],
+    text: &'a str,
+    around: &'a [(LineId, String)],
+    at: usize,
 }
 
 /// A document as the core sees it: live lines in order, and every line ID
@@ -1121,6 +1375,19 @@ fn check_path(path: &str) -> Result<()> {
     } else {
         Err(Error::BadPath(path.into()))
     }
+}
+
+/// [`Store::file_key`] inside a transaction that is already open.
+fn file_key_in(txn: &ArcTxn<Txn>, path: &str) -> Result<(Hash, ChangePosition)> {
+    let t = txn.read();
+    let inode =
+        pijul_core::fs::find_inode(&*t, path).map_err(|_| Error::NotTracked(path.into()))?;
+    let inode = *t
+        .get_inodes(&inode, None)
+        .map_err(pijul)?
+        .ok_or_else(|| Error::NotTracked(path.into()))?;
+    let change: Hash = (*t.get_external(&inode.change).map_err(pijul)?).into();
+    Ok((change, inode.pos))
 }
 
 /// Open the channel for `at`. `main` is created on first use; a proposal's
