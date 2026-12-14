@@ -142,7 +142,8 @@ Built from the command, so the ID map is exact.
   own, which changes no text and leaves the map right.
 - A file without a final newline gains one when the block holds its last
   line; when the block goes to the end, the old last line is rewritten to
-  gain a newline and the file still ends without one.
+  gain a newline and the file still ends without one (unless the block
+  ends in an empty line, which needs a newline after it).
 - The `move-in` patch cannot name its own hash before it is hashed, so the map
   stores new lines as self-relative offsets: `"map": [["<old id>", <offset>], …]`.
   `view(..).moves()` turns them into `LineId { change: <that patch's hash>, offset }`,

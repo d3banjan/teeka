@@ -447,3 +447,19 @@ fn a_reorder_with_overlapping_blocks_is_refused() {
     ));
     assert!(store.proposal(p).unwrap().patches.is_empty());
 }
+
+#[test]
+fn a_block_ending_in_an_empty_line_can_move_to_the_end_of_a_file_without_a_final_newline() {
+    // The empty last line of the block cannot end the file without a
+    // newline after it, so the file gains one.
+    let ws = tempfile::tempdir().unwrap();
+    let mut store = Store::open(ws.path()).unwrap();
+    store.track("d.md", "x\nc\n\n\naz").unwrap();
+    let p = store.open_proposal("Move").unwrap();
+    let r = store.render("d.md", Channel::Proposal(p)).unwrap();
+    let block = r.lines[0].0.clone()..=r.lines[2].0.clone();
+    store.stage_move(p, "d.md", block, None).unwrap();
+    let after = store.render("d.md", Channel::Proposal(p)).unwrap();
+    assert_eq!(after.text(), "\naz\nx\nc\n\n");
+    assert_eq!(followed(&store, p, &r, 0..=2), [2, 3, 4]);
+}
