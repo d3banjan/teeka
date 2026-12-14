@@ -43,9 +43,15 @@ Two library crates exist so far.
 - `render` returns the live lines, each with its permanent ID
   (change hash, byte offset).
 - `view` implements the core's `LineGraph`, telling tombstoned IDs from
-  ones the document never had. `markdown_heading` marks Markdown headings.
-- Proposals, moves, merge rules and the hash check come next; the design
-  and build order are in [docs/teeka-store-spec.md](docs/teeka-store-spec.md).
+  ones the document never had, from a per-document cache of known IDs.
+  `markdown_heading` marks Markdown headings.
+- `open_proposal` forks a proposal from the approved state with its
+  intent; `stage_text` records patches on it; `approve` fast-forwards them
+  onto the approved state and `.teeka/log`; `deny` drops it.
+- `check` compares a document on disk with its sidecar hash. The pristine
+  is a cache: opening the store rebuilds it from the log when they differ.
+- Moves and merge rules come next; the design and build order are in
+  [docs/teeka-store-spec.md](docs/teeka-store-spec.md).
 
 ### How quote re-anchoring works
 
