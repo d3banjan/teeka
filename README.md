@@ -10,7 +10,7 @@ pijul-core store; the core knows nothing about pijul or file formats.
 
 ## Status
 
-Two library crates exist so far.
+Two library crates and the `teeka` CLI exist so far.
 
 `crates/teeka-core` (Apache-2.0, no pijul):
 
@@ -59,9 +59,17 @@ Two library crates exist so far.
   moves; `stage_reorder` puts blocks in a given order, moving only those
   outside the longest run already in order. `view(..).moves()` collects
   the maps, so `resolve` reports a moved section as `moved`.
-- `teeka import` comes next ([docs/import.md](docs/import.md)); the
-  design and build order are in
+- The design and build order are in
   [docs/teeka-store-spec.md](docs/teeka-store-spec.md).
+
+`crates/teeka-cli` (GPL-3.0-or-later, the `teeka` binary):
+
+- `teeka import plan SOURCE --into DIR` and `teeka import apply ID` bring a
+  git repository's notes into the workspace as one proposal
+  ([docs/import.md](docs/import.md)).
+- `teeka approve P` approves a proposal and writes its files, read-only;
+  `teeka status` lists open proposals and files not as approved.
+- `teeka reanchor` re-anchors quote selectors for the benchmark.
 
 ### How quote re-anchoring works
 

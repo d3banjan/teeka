@@ -1,5 +1,6 @@
 //! `teeka reanchor`: re-anchor a stream of cases, one JSON object per line.
-//! `teeka import`: see [`teeka_cli::import`].
+//! `teeka import`: see [`teeka_cli::import`]; `teeka approve` and
+//! `teeka status`: see [`teeka_cli::workspace`].
 //!
 //! Input line (field names follow teeka-bench's `spans.jsonl`):
 //!
@@ -89,7 +90,9 @@ fn run() -> Result<(), String> {
 const USAGE: &str = "usage:
   teeka reanchor < cases.jsonl > answers.jsonl
   teeka import plan SOURCE --into DIR
-  teeka import apply ID";
+  teeka import apply ID
+  teeka approve PROPOSAL
+  teeka status";
 
 /// `teeka import ...`, run in the current directory as the workspace.
 fn import(args: &[&str]) -> Result<(), String> {
@@ -141,12 +144,45 @@ fn import(args: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
+/// `teeka approve P`, in the current directory as the workspace.
+fn approve(p: &str) -> Result<(), String> {
+    let id = p
+        .strip_prefix('p')
+        .and_then(|n| n.parse().ok())
+        .map(teeka_store::ProposalId)
+        .ok_or_else(|| format!("not a proposal id: {p}"))?;
+    let written = teeka_cli::workspace::approve(Path::new("."), id)?;
+    println!("approved {id}; wrote {} files, read-only", written.len());
+    Ok(())
+}
+
+/// `teeka status`: open proposals, then files not as approved.
+fn status() -> Result<(), String> {
+    use teeka_cli::workspace::FileState;
+    let s = teeka_cli::workspace::status(Path::new("."))?;
+    for (p, intent) in &s.proposals {
+        println!("{p}\topen\t{intent}");
+    }
+    for (path, state) in &s.files {
+        let state = match state {
+            FileState::Clean => "clean",
+            FileState::Unbaked => "unwritten",
+            FileState::External => "changed outside teeka",
+            FileState::Missing => "missing",
+        };
+        println!("{path}\t{state}");
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
         ["reanchor"] => run(),
         ["import", rest @ ..] => import(rest),
+        ["approve", p] => approve(p),
+        ["status"] => status(),
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
