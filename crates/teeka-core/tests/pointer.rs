@@ -205,6 +205,7 @@ fn older_heading_brought_next_to_the_body_is_not_a_rename() {
     d.delete(d.find("## Flood"));
     let r = resolve(&p, &d.view(), &MoveMap::new(), &opts());
     assert_eq!(r.anchored_by, Some(AnchoredBy::FirstBody));
+    assert_eq!(r.status, PointerStatus::Merged);
     assert_eq!(texts(&d, &r.lines), ["The river rose."]);
 }
 
@@ -217,8 +218,8 @@ fn deleted_heading_under_an_empty_section_is_not_a_rename() {
     d.delete(d.find("## Rivers"));
     let r = resolve(&p, &d.view(), &MoveMap::new(), &opts());
     assert_eq!(r.anchored_by, Some(AnchoredBy::FirstBody));
+    assert_eq!(r.status, PointerStatus::Merged);
     assert_eq!(texts(&d, &r.lines), ["The river rose."]);
-    assert_eq!((r.changed, r.removed, r.added), (0, 1, 0));
 
     // At the top of the document there is no line above to compare with.
     let mut d = Doc::new("## Rivers\nThe river rose.");
@@ -228,6 +229,42 @@ fn deleted_heading_under_an_empty_section_is_not_a_rename() {
     assert_eq!(r.anchored_by, Some(AnchoredBy::RenamedHeading));
     assert_eq!(texts(&d, &r.lines)[0], "## Floods");
     assert_eq!((r.changed, r.removed, r.added), (1, 0, 0));
+}
+
+/// Deleting a heading folds its body into the section above: that section
+/// gains the lines, and this one is gone even though its body survives.
+#[test]
+fn deleted_heading_merges_the_body_into_the_section_above() {
+    let mut d = Doc::new(TEXT);
+    let flood = section_at(&d.view(), d.find("## Flood")).unwrap();
+    let weather = section_at(&d.view(), d.find("## Weather")).unwrap();
+    d.delete(d.find("## Weather"));
+
+    let r = resolve(&weather, &d.view(), &MoveMap::new(), &opts());
+    assert_eq!(r.status, PointerStatus::Merged);
+    assert!(r.is_stale());
+    assert_eq!(texts(&d, &r.lines), ["Rain eased by noon."]);
+    assert_eq!((r.changed, r.removed, r.added), (0, 2, 0));
+
+    let r = resolve(&flood, &d.view(), &MoveMap::new(), &opts());
+    assert_eq!(r.status, PointerStatus::Changed);
+    assert_eq!(texts(&d, &r.lines).last().unwrap(), "Rain eased by noon.");
+    assert_eq!((r.changed, r.removed, r.added), (0, 0, 1));
+}
+
+/// Without a section above, the body joins the text before any heading.
+/// Edits to the body in the same change don't show: the section is gone.
+#[test]
+fn deleted_first_heading_merges_the_body_into_the_preamble() {
+    let mut d = Doc::new("## Rivers\nThe river rose.\nRoads closed.\n## Weather\nRain.");
+    let p = section_at(&d.view(), 0).unwrap();
+    d.delete(0);
+    let w = d.find("Roads closed.");
+    d.rewrite(w, "Roads reopened.");
+    let r = resolve(&p, &d.view(), &MoveMap::new(), &opts());
+    assert_eq!(r.status, PointerStatus::Merged);
+    assert_eq!(texts(&d, &r.lines), ["The river rose.", "Roads reopened."]);
+    assert_eq!((r.changed, r.removed, r.added), (0, 3, 0));
 }
 
 #[test]
