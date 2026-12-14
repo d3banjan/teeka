@@ -43,12 +43,20 @@ pub enum Error {
     NotTracked(String),
     #[error("the log names patch {} but its change file is not here (yet)", .0.to_base32())]
     MissingChange(Hash),
+    #[error("a proposal needs an intent")]
+    NoIntent,
+    #[error("no open proposal {0}")]
+    NoProposal(ProposalId),
+    #[error("unreadable proposal file for {0}")]
+    BadProposal(ProposalId),
+    #[error("unreadable proposal counter: {0:?}")]
+    BadCounter(String),
     #[error("not a patch hash in .teeka/log: {0:?}")]
     BadLog(String),
     #[error("{path} has {count} conflicts on {channel}")]
     Conflicted {
         path: String,
-        channel: &'static str,
+        channel: String,
         count: usize,
     },
 }
@@ -75,19 +83,82 @@ type Txn = MutTxn0;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Which state of the workspace to read. Only the approved state exists so
-/// far; proposals come with staging.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Which state of the workspace to read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Channel {
     /// The approved state.
     Main,
+    /// An open proposal: `main` as it was when the proposal was opened,
+    /// plus the patches staged on it.
+    Proposal(ProposalId),
 }
 
 impl Channel {
-    pub fn name(self) -> &'static str {
+    /// The pijul channel name.
+    pub fn name(self) -> String {
         match self {
-            Channel::Main => "main",
+            Channel::Main => "main".into(),
+            Channel::Proposal(p) => format!("p/{p}"),
         }
+    }
+}
+
+/// A proposal's number, shown as `p<n>`. Numbers are never reused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ProposalId(pub u32);
+
+impl std::fmt::Display for ProposalId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "p{}", self.0)
+    }
+}
+
+impl std::str::FromStr for ProposalId {
+    type Err = ();
+    fn from_str(s: &str) -> std::result::Result<Self, ()> {
+        s.strip_prefix('p')
+            .and_then(|n| n.parse().ok())
+            .map(ProposalId)
+            .ok_or(())
+    }
+}
+
+/// An open proposal, as kept in `.teeka/proposals/<id>.md`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Proposal {
+    pub id: ProposalId,
+    /// Why the proposal exists. Never empty.
+    pub intent: String,
+    /// How many patches `log` held when the proposal was forked from `main`.
+    pub base: usize,
+    /// Staged patches, in the order they were recorded.
+    pub patches: Vec<Hash>,
+}
+
+impl Proposal {
+    /// Header lines (`base <n>`, then one `patch <hash>` each), a blank
+    /// line, then the intent as written.
+    fn to_text(&self) -> String {
+        let mut text = format!("base {}\n", self.base);
+        for h in &self.patches {
+            text += &format!("patch {}\n", h.to_base32());
+        }
+        text + "\n" + &self.intent + "\n"
+    }
+
+    fn from_text(id: ProposalId, text: &str) -> Option<Proposal> {
+        let (header, intent) = text.split_once("\n\n")?;
+        let mut lines = header.lines();
+        let base = lines.next()?.strip_prefix("base ")?.parse().ok()?;
+        let patches = lines
+            .map(|l| Hash::from_base32(l.strip_prefix("patch ")?.as_bytes()))
+            .collect::<Option<Vec<_>>>()?;
+        Some(Proposal {
+            id,
+            intent: intent.strip_suffix('\n').unwrap_or(intent).into(),
+            base,
+            patches,
+        })
     }
 }
 
@@ -240,7 +311,17 @@ impl Store {
         }
         txn.write().add_file(path, 0).map_err(pijul)?;
         let channel = open_channel(&txn, Channel::Main)?;
-        let hash = self.record(&txn, &channel, path, text, "track", "track")?;
+        let hash = self.record(
+            &txn,
+            &channel,
+            path,
+            text,
+            Meta {
+                message: "track",
+                kind: "track",
+                commit: None,
+            },
+        )?;
         drop(channel);
         self.append_log(&[hash])?;
         txn.commit().map_err(pijul)?;
@@ -256,11 +337,134 @@ impl Store {
         }
         let txn = self.txn()?;
         let channel = open_channel(&txn, Channel::Main)?;
-        let hash = self.record(&txn, &channel, path, text, "external edit", "external")?;
+        let hash = self.record(
+            &txn,
+            &channel,
+            path,
+            text,
+            Meta {
+                message: "external edit",
+                kind: "external",
+                commit: None,
+            },
+        )?;
         drop(channel);
         self.append_log(&[hash])?;
         txn.commit().map_err(pijul)?;
         Ok(Some(hash))
+    }
+
+    /// Open a proposal forked from `main`. Every patch staged on it carries
+    /// `intent` as its message, so the intent cannot be empty.
+    pub fn open_proposal(&mut self, intent: &str) -> Result<ProposalId> {
+        if intent.trim().is_empty() {
+            return Err(Error::NoIntent);
+        }
+        let dir = self.proposals_dir();
+        std::fs::create_dir_all(&dir)?;
+        let id = self.next_proposal_id()?;
+        let proposal = Proposal {
+            id,
+            intent: intent.into(),
+            base: self.log()?.len(),
+            patches: Vec::new(),
+        };
+        let txn = self.txn()?;
+        let main = open_channel(&txn, Channel::Main)?;
+        txn.write()
+            .fork(&main, &SmallString::from_str(&Channel::Proposal(id).name()))
+            .map_err(pijul)?;
+        drop(main);
+        txn.commit().map_err(pijul)?;
+        self.write_proposal(&proposal)?;
+        Ok(id)
+    }
+
+    /// Record `text` as the new state of `path` on proposal `p`. Returns
+    /// `None` when it equals the proposal's current render.
+    pub fn stage_text(&mut self, p: ProposalId, path: &str, text: &str) -> Result<Option<Hash>> {
+        let mut proposal = self.proposal(p)?;
+        let at = Channel::Proposal(p);
+        if self.render(path, at)?.text() == text {
+            return Ok(None);
+        }
+        let txn = self.txn()?;
+        let channel = open_channel(&txn, at)?;
+        let hash = self.record(
+            &txn,
+            &channel,
+            path,
+            text,
+            Meta {
+                message: &proposal.intent,
+                kind: "edit",
+                commit: Some(p),
+            },
+        )?;
+        drop(channel);
+        txn.commit().map_err(pijul)?;
+        proposal.patches.push(hash);
+        self.write_proposal(&proposal)?;
+        Ok(Some(hash))
+    }
+
+    /// The open proposal `p`.
+    pub fn proposal(&self, p: ProposalId) -> Result<Proposal> {
+        let text = match std::fs::read_to_string(self.proposal_path(p)) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Error::NoProposal(p));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        Proposal::from_text(p, &text).ok_or(Error::BadProposal(p))
+    }
+
+    /// The open proposals, oldest first.
+    pub fn proposals(&self) -> Result<Vec<ProposalId>> {
+        let mut ids = Vec::new();
+        let entries = match std::fs::read_dir(self.proposals_dir()) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ids),
+            Err(e) => return Err(e.into()),
+        };
+        for entry in entries {
+            let name = entry?.file_name();
+            let name = name.to_string_lossy();
+            if let Some(id) = name.strip_suffix(".md").and_then(|n| n.parse().ok()) {
+                ids.push(id);
+            }
+        }
+        ids.sort();
+        Ok(ids)
+    }
+
+    fn proposals_dir(&self) -> PathBuf {
+        self.root.join(STORE_DIR).join("proposals")
+    }
+
+    fn proposal_path(&self, p: ProposalId) -> PathBuf {
+        self.proposals_dir().join(format!("{p}.md"))
+    }
+
+    fn write_proposal(&self, proposal: &Proposal) -> Result<()> {
+        write_durably(
+            &self.proposal_path(proposal.id),
+            proposal.to_text().as_bytes(),
+        )
+    }
+
+    /// The next unused proposal number, from a counter kept beside the
+    /// proposals so that numbers of closed proposals are never reused.
+    fn next_proposal_id(&self) -> Result<ProposalId> {
+        let counter = self.proposals_dir().join("next");
+        let next = match std::fs::read_to_string(&counter) {
+            Ok(n) => n.trim().parse().map_err(|_| Error::BadCounter(n))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 1,
+            Err(e) => return Err(e.into()),
+        };
+        write_durably(&counter, format!("{}\n", next + 1).as_bytes())?;
+        Ok(ProposalId(next))
     }
 
     /// Hashes of the approved patches, in the order they were applied to
@@ -426,8 +630,7 @@ impl Store {
         channel: &ChannelRef<Txn>,
         path: &str,
         text: &str,
-        message: &str,
-        noun: &str,
+        meta: Meta<'_>,
     ) -> Result<Hash> {
         // pijul checks that every tracked file along the way still exists
         // and records a deletion for any that is missing, so the working
@@ -466,7 +669,11 @@ impl Store {
             .map(|a| a.globalize(&*txn.read()).map_err(pijul))
             .collect::<Result<Vec<_>>>()?;
         let contents = std::mem::take(&mut *rec.contents.lock());
-        let metadata = serde_json::to_vec(&json!({ "teeka": { "kind": noun } }))
+        let mut teeka = json!({ "kind": meta.kind });
+        if let Some(p) = meta.commit {
+            teeka["commit"] = p.to_string().into();
+        }
+        let metadata = serde_json::to_vec(&json!({ "teeka": teeka }))
             .expect("a JSON literal always serialises");
         let mut change = Change::make_change(
             &*txn.read(),
@@ -474,7 +681,7 @@ impl Store {
             actions,
             contents,
             ChangeHeader {
-                message: message.into(),
+                message: meta.message.into(),
                 authors: vec![],
                 description: None,
                 timestamp: jiff::Timestamp::now(),
@@ -495,6 +702,14 @@ impl Store {
         .map_err(pijul)?;
         Ok(hash)
     }
+}
+
+/// What a recorded patch says about itself: its header message, and the
+/// noun and proposal that go under `teeka` in its metadata.
+struct Meta<'a> {
+    message: &'a str,
+    kind: &'a str,
+    commit: Option<ProposalId>,
 }
 
 /// A document as the core sees it: live lines in order, and every line ID
@@ -559,7 +774,7 @@ fn write_durably(path: &Path, bytes: &[u8]) -> Result<()> {
 
 fn open_channel(txn: &ArcTxn<Txn>, at: Channel) -> Result<ChannelRef<Txn>> {
     txn.write()
-        .open_or_create_channel(&SmallString::from_str(at.name()))
+        .open_or_create_channel(&SmallString::from_str(&at.name()))
         .map_err(pijul)
 }
 
