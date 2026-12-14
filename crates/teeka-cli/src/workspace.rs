@@ -138,6 +138,13 @@ pub fn approve(workspace: &Path, p: ProposalId) -> Result<Vec<String>, String> {
     Ok(paths)
 }
 
+/// `teeka deny P`: close proposal `p` without approving it. Nothing is
+/// written; the files it added are free for another proposal.
+pub fn deny(workspace: &Path, p: ProposalId) -> Result<(), String> {
+    let mut store = Store::open(workspace).map_err(|e| e.to_string())?;
+    store.deny(p).map_err(|e| e.to_string())
+}
+
 /// `teeka write`: write every approved file that is not on disk yet, or
 /// is still what teeka wrote before a newer approval, and record the hash
 /// of one that holds the approved text but has none recorded (all after

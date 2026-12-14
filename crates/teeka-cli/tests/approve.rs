@@ -310,3 +310,16 @@ fn write_keeps_going_past_a_file_it_cannot_write() {
         "b\n"
     );
 }
+
+#[test]
+fn deny_closes_a_proposal_and_frees_its_paths() {
+    let ws = tempfile::tempdir().unwrap();
+    let p = proposal_with_new_note(ws.path());
+    workspace::deny(ws.path(), p).unwrap();
+    let status = workspace::status(ws.path()).unwrap();
+    assert!(status.proposals.is_empty() && status.files.is_empty());
+    assert!(!ws.path().join("projects/demo/notes.md").exists());
+    // The path is free for another proposal.
+    let q = proposal_with_new_note(ws.path());
+    workspace::approve(ws.path(), q).unwrap();
+}

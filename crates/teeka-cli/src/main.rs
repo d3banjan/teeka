@@ -1,6 +1,7 @@
 //! `teeka reanchor`: re-anchor a stream of cases, one JSON object per line.
 //! `teeka import`: see [`teeka_cli::import`]; `teeka approve`,
-//! `teeka write` and `teeka status`: see [`teeka_cli::workspace`].
+//! `teeka deny`, `teeka write` and `teeka status`: see
+//! [`teeka_cli::workspace`].
 //!
 //! Input line (field names follow teeka-bench's `spans.jsonl`):
 //!
@@ -87,6 +88,7 @@ const USAGE: &str = "usage:
   teeka import plan SOURCE --into DIR
   teeka import apply ID
   teeka approve PROPOSAL
+  teeka deny PROPOSAL
   teeka write
   teeka status";
 
@@ -140,15 +142,27 @@ fn import(args: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-/// `teeka approve P`, in the current directory as the workspace.
-fn approve(p: &str) -> Result<(), String> {
-    let id = p
-        .strip_prefix('p')
+/// `p<n>` as a proposal id.
+fn proposal_id(p: &str) -> Result<teeka_store::ProposalId, String> {
+    p.strip_prefix('p')
         .and_then(|n| n.parse().ok())
         .map(teeka_store::ProposalId)
-        .ok_or_else(|| format!("not a proposal id: {p}"))?;
+        .ok_or_else(|| format!("not a proposal id: {p}"))
+}
+
+/// `teeka approve P`, in the current directory as the workspace.
+fn approve(p: &str) -> Result<(), String> {
+    let id = proposal_id(p)?;
     let written = teeka_cli::workspace::approve(Path::new("."), id)?;
     println!("approved {id}; wrote {} files, read-only", written.len());
+    Ok(())
+}
+
+/// `teeka deny P`: close a proposal without approving it.
+fn deny(p: &str) -> Result<(), String> {
+    let id = proposal_id(p)?;
+    teeka_cli::workspace::deny(Path::new("."), id)?;
+    println!("denied {id}");
     Ok(())
 }
 
@@ -185,6 +199,7 @@ fn main() -> ExitCode {
         ["reanchor"] => run(),
         ["import", rest @ ..] => import(rest),
         ["approve", p] => approve(p),
+        ["deny", p] => deny(p),
         ["write"] => write(),
         ["status"] => status(),
         _ => {
