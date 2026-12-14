@@ -24,6 +24,7 @@ use std::process::ExitCode;
 use teeka_core::anchor::{
     Options, Status, TextAnchor, TextPositionSelector, TextQuoteSelector, Via, reanchor,
 };
+use teeka_store::Store;
 
 #[derive(Deserialize)]
 struct Case {
@@ -120,8 +121,20 @@ fn import(args: &[&str]) -> Result<(), String> {
                 .map(import::ImportId)
                 .ok_or_else(|| format!("not an import id: {id}"))?;
             let plan = import::read_plan(workspace, id)?;
-            let done = import::apply(workspace, &plan);
-            println!("copied {} files; opened {}", done.copied, done.proposal);
+            let done = import::apply(workspace, &plan)?;
+            println!(
+                "opened {} \"{}\": {} files and SOURCE.md",
+                done.proposal,
+                Store::open(workspace)
+                    .and_then(|s| s.proposal(done.proposal))
+                    .map(|p| p.intent)
+                    .unwrap_or_default(),
+                done.copied
+            );
+            println!(
+                "next: teeka approve {}; then run marking when ready",
+                done.proposal
+            );
         }
         _ => return Err(USAGE.into()),
     }

@@ -80,7 +80,8 @@ snapshots (web pages have no history here) and for phrases inside a section:
 
 The core stays Apache-2.0. `teeka-store` wraps pijul-core
 (GPL-2.0-or-later) and is GPL-3.0-or-later, with its own `LICENSE`. The
-`teeka` CLI will ship as GPL-3.0 once it links the store; it does not yet.
+`teeka` CLI (`crates/teeka-cli`) links the store, so it is
+GPL-3.0-or-later too, with its own `LICENSE`.
 
 ## Use from the benchmark
 
@@ -125,4 +126,5 @@ randomized edit tests.
 
 ## License
 
-Apache-2.0
+Apache-2.0, except `crates/teeka-store` and `crates/teeka-cli`, which are
+GPL-3.0-or-later (see their `LICENSE` files).

@@ -1,9 +1,9 @@
 [package]
 name = "teeka-cli"
-description = "Command-line front end for teeka-core"
+description = "Command-line front end for teeka"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license = "GPL-3.0-or-later"
 repository.workspace = true
 rust-version.workspace = true
 
@@ -13,7 +13,9 @@ path = "src/main.rs"
 
 [dependencies]
 blake3 = "1"
+jiff = "0.2"
 teeka-core = { path = "../teeka-core" }
+teeka-store = { path = "../teeka-store" }
 serde.workspace = true
 serde_json.workspace = true
 

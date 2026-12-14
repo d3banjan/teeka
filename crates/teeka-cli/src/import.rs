@@ -1,12 +1,11 @@
 //! `teeka import`: bring an existing project's notes into a teeka
 //! workspace without touching the original. See `docs/import.md`.
-//!
-//! Scaffolding: the types and verbs are defined, the bodies are not
-//! implemented yet.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use teeka_store::{ProposalId, Store};
 
 /// An import plan's number: `i<n>`, kept in `.teeka/imports/i<n>.tsv`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -78,7 +77,7 @@ pub struct Applied {
     pub copied: usize,
     pub cited: usize,
     /// The proposal that adds the copies, `Import <name>@<commit>`.
-    pub proposal: String,
+    pub proposal: ProposalId,
 }
 
 /// `teeka import plan SOURCE --into DIR`: list every file under `source`
@@ -120,7 +119,23 @@ pub fn plan(workspace: &Path, source: &Path, into: &Path) -> Result<Plan, String
             // would block apply).
             (Action::Cite, "not a regular file in the working tree")
         } else if path.ends_with(".md") {
-            (Action::Copy, "prose note")
+            // Checked here, so apply does not refuse a default plan.
+            if teeka_store::check_path(path).is_err() {
+                (Action::Cite, "a name teeka cannot store")
+            } else if path
+                .split('/')
+                .next()
+                .is_some_and(|top| top.eq_ignore_ascii_case("SOURCE.md"))
+            {
+                (Action::Cite, "named like the source note")
+            } else if std::fs::read(source.join(path))
+                .map(|b| String::from_utf8(b).is_err())
+                .unwrap_or(true)
+            {
+                (Action::Cite, "not UTF-8 text")
+            } else {
+                (Action::Copy, "prose note")
+            }
         } else {
             (Action::Cite, "code, config or data")
         };
@@ -158,6 +173,21 @@ pub fn plan(workspace: &Path, source: &Path, into: &Path) -> Result<Plan, String
             reason: "untracked".into(),
         });
     }
+    // Two copies whose names differ only in letter case would be one
+    // file on macOS and Windows, and apply refuses them: cite the later.
+    let mut first: HashMap<String, PathBuf> = HashMap::new();
+    for row in rows.iter_mut().filter(|r| r.action == Action::Copy) {
+        let key = row.path.to_string_lossy().to_lowercase();
+        match first.get(&key) {
+            Some(other) => {
+                row.action = Action::Cite;
+                row.reason = format!("differs from {} only in letter case", other.display());
+            }
+            None => {
+                first.insert(key, row.path.clone());
+            }
+        }
+    }
     let mut plan = Plan {
         id: next_id(workspace)?,
         source: Source {
@@ -174,6 +204,8 @@ pub fn plan(workspace: &Path, source: &Path, into: &Path) -> Result<Plan, String
     let text = plan.to_text()?;
     loop {
         let file = plan_path(workspace, plan.id);
+        // The plan is written inside the workspace, never through a symlink.
+        no_symlinks(workspace, file.strip_prefix(workspace).expect("under it"))?;
         std::fs::create_dir_all(file.parent().expect("plan files live in a directory"))
             .map_err(|e| e.to_string())?;
         // Another plan made at the same moment may have taken this ID;
@@ -317,21 +349,16 @@ impl std::str::FromStr for Action {
 /// The destination must be a plain relative path inside the workspace,
 /// and not in the store's own directory.
 fn check_into(into: &Path) -> Result<(), String> {
-    use std::path::Component;
-    let plain = !into.as_os_str().is_empty()
-        && into.components().all(|c| matches!(c, Component::Normal(_)))
-        && !into
-            .components()
-            .next()
-            // Any case: on a case-insensitive file system `.Teeka` is the
-            // store's own directory.
-            .is_some_and(|c| {
-                c.as_os_str()
-                    .to_string_lossy()
-                    .to_ascii_lowercase()
-                    .starts_with(".teeka")
-            });
-    if plain {
+    // The store's own rule, so a plan never names a destination that
+    // apply would refuse for every copy; and `.teeka` in any case, which
+    // is the store's own directory on a case-insensitive file system.
+    let ok = into.to_str().is_some_and(|s| {
+        teeka_store::check_path(s).is_ok()
+            && !s
+                .split('/')
+                .any(|c| c.to_ascii_lowercase().starts_with(".teeka"))
+    });
+    if ok {
         Ok(())
     } else {
         Err(format!(
@@ -601,9 +628,382 @@ fn git_paths(dir: &Path, args: &[&str]) -> Result<Vec<PathBuf>, String> {
 
 /// `teeka import apply ID`: open one proposal that adds every `copy` row
 /// (read from the source, never moved) and `SOURCE.md` (source, commit,
-/// modified files, date, and the `cite` rows). Files are written on approve,
-/// like any other change. Refuses a plan with `review` rows.
-pub fn apply(workspace: &Path, plan: &Plan) -> Applied {
-    let _ = (workspace, plan);
-    unimplemented!("teeka import apply")
+/// modified files, date, and the `cite` rows) under the destination.
+/// Files are written on approve, like any other change.
+///
+/// Refuses a plan with `review` rows, without its `# commit:` or
+/// `# uncommitted:` line, or whose rows are not one per source file; a
+/// source that changed since the plan (its commit, its set of uncommitted
+/// files, or any file outside the commit); and a copy under a symlink.
+/// Every copy is read before anything is staged, and if staging fails
+/// the proposal is denied, so a failed apply leaves nothing behind.
+pub fn apply(workspace: &Path, plan: &Plan) -> Result<Applied, String> {
+    let open = plan
+        .rows
+        .iter()
+        .filter(|r| r.action == Action::Review)
+        .count();
+    if open > 0 {
+        return Err(format!(
+            "{}: {open} rows still to review; set each to copy or cite",
+            plan.id
+        ));
+    }
+    // Without these, apply could not tell if the source changed, and
+    // SOURCE.md would cite files by a commit it does not know.
+    let missing =
+        |header: &str| format!("{}: the plan has no `{header}` line; plan again", plan.id);
+    let commit = plan
+        .source
+        .commit
+        .as_deref()
+        .ok_or_else(|| missing("# commit:"))?;
+    let digest = plan
+        .source
+        .uncommitted
+        .as_deref()
+        .ok_or_else(|| missing("# uncommitted:"))?;
+    // The plan's `# source:` and `# into:` lines can be edited; check
+    // them again, as plan did.
+    check_source(workspace, &plan.source.root, &plan.into)?;
+    check_unchanged(plan, commit, digest)?;
+    check_rows(plan, commit)?;
+    let in_commit = git_paths(
+        &plan.source.root,
+        &["ls-tree", "-r", "-z", "--name-only", commit],
+    )?;
+    // Store paths are `/`-separated on every system; `Path::join` would
+    // use `\` on Windows.
+    let utf8 = |p: &Path| {
+        p.to_str()
+            .map(str::to_string)
+            .ok_or_else(|| format!("not a UTF-8 path: {}", p.display()))
+    };
+    let into = utf8(&plan.into)?;
+    let dest = |p: &Path| -> Result<String, String> {
+        let rel: Vec<String> = p
+            .components()
+            .map(|c| utf8(Path::new(c.as_os_str())))
+            .collect::<Result<_, _>>()?;
+        Ok(format!("{into}/{}", rel.join("/")))
+    };
+    let mut files = Vec::new();
+    // Every copy that cannot be made, at once, so one run names them all.
+    let mut refused = Vec::new();
+    for row in plan.rows.iter().filter(|r| r.action == Action::Copy) {
+        match read_copy(&plan.source.root, &row.path) {
+            Ok(text) => files.push((dest(&row.path)?, text)),
+            Err(e) => refused.push(e),
+        }
+    }
+    if !refused.is_empty() {
+        return Err(refused.join("\n"));
+    }
+    // Again, now the copies are read: a file edited while they were read
+    // would otherwise be staged as if it were the commit's.
+    check_unchanged(plan, commit, digest)?;
+    let note = dest(Path::new("SOURCE.md"))?;
+    files.push((note, source_note(plan, commit, &in_commit)));
+
+    let mut store = Store::open(workspace).map_err(|e| e.to_string())?;
+    // Files on `main` and on every open proposal: whichever is approved
+    // first, the other must still fit on disk.
+    let mut existing = store.tracked().map_err(|e| e.to_string())?;
+    for q in store.proposals().map_err(|e| e.to_string())? {
+        existing.extend(store.changed_paths(q).map_err(|e| e.to_string())?);
+    }
+    check_clashes(&files, &existing)?;
+    let p = store
+        .open_proposal(&intent(plan, commit))
+        .map_err(|e| e.to_string())?;
+    // All or none: an apply that fails or is stopped never leaves a
+    // proposal with only some of the files.
+    let staged: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    if let Err(e) = store.stage_new_files(p, &staged) {
+        let _ = store.deny(p);
+        return Err(e.to_string());
+    }
+    Ok(Applied {
+        copied: files.len() - 1,
+        cited: plan
+            .rows
+            .iter()
+            .filter(|r| r.action == Action::Cite)
+            .count(),
+        proposal: p,
+    })
+}
+
+/// Refuse `path` if it, or any directory between `root` and it, is a
+/// symlink, which could point outside `root`.
+pub(crate) fn no_symlinks(root: &Path, path: &Path) -> Result<(), String> {
+    let mut at = root.to_path_buf();
+    for part in path.components() {
+        at.push(part);
+        match std::fs::symlink_metadata(&at) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "{}: {} is a symlink, which could point outside {}",
+                    path.display(),
+                    at.display(),
+                    root.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a source whose commit, set of uncommitted files, or any file
+/// outside the commit is not what the plan recorded, so `SOURCE.md`
+/// describes the files that are copied.
+fn check_unchanged(plan: &Plan, commit: &str, digest: &str) -> Result<(), String> {
+    let root = &plan.source.root;
+    let now = git(root, &["rev-parse", "HEAD"])?;
+    let modified = modified_files(root)?;
+    let mut planned = plan.source.modified.clone();
+    planned.sort();
+    let changed = uncommitted_digest(root, &modified)? != digest;
+    if now.trim() != commit || modified != planned || changed {
+        return Err(format!(
+            "{} changed since {} was planned; plan again",
+            root.display(),
+            plan.id
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse a plan whose rows are not exactly the source's files, one row
+/// each: a lost row would leave a file out of both the copies and
+/// `SOURCE.md`, and an extra one (a typo, an ignored file, a path outside
+/// the source, a second row for a file) would copy or cite something the
+/// plan never checked.
+fn check_rows(plan: &Plan, commit: &str) -> Result<(), String> {
+    let root = &plan.source.root;
+    // The commit too, for files deleted in the index since.
+    let source: std::collections::HashSet<PathBuf> = git_paths(root, &["ls-files", "-z"])?
+        .into_iter()
+        .chain(git_paths(
+            root,
+            &["ls-files", "-z", "--others", "--exclude-standard"],
+        )?)
+        .chain(git_paths(
+            root,
+            &["ls-tree", "-r", "-z", "--name-only", commit],
+        )?)
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut extra: Vec<&Path> = Vec::new();
+    for r in &plan.rows {
+        if !seen.insert(r.path.as_path()) || !source.contains(&r.path) {
+            extra.push(&r.path);
+        }
+    }
+    if !extra.is_empty() {
+        return Err(format!(
+            "{}: {} rows are not one per source file (a second row, or a file the \
+             source does not have): {}",
+            plan.id,
+            extra.len(),
+            shown(extra.iter().copied())
+        ));
+    }
+    let mut missing: Vec<&Path> = source
+        .iter()
+        .map(PathBuf::as_path)
+        .filter(|p| !seen.contains(p))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    missing.sort();
+    Err(format!(
+        "{}: {} source files have no row (every file needs copy or cite): {}",
+        plan.id,
+        missing.len(),
+        shown(missing.into_iter())
+    ))
+}
+
+/// The first five paths, then `...` if there are more.
+fn shown<'a>(paths: impl ExactSizeIterator<Item = &'a Path>) -> String {
+    let more = paths.len() > 5;
+    let mut text: Vec<String> = paths.take(5).map(|p| p.display().to_string()).collect();
+    if more {
+        text.push("...".into());
+    }
+    text.join(", ")
+}
+
+/// Refuse new files (copies and `SOURCE.md`) that cannot all sit on disk
+/// beside each other and the `existing` files: two paths that differ only
+/// in letter case (one file on macOS and Windows), or a file where another
+/// path needs a folder.
+fn check_clashes(files: &[(String, String)], existing: &[String]) -> Result<(), String> {
+    let mut seen: HashMap<String, &str> = existing
+        .iter()
+        .map(|t| (t.to_lowercase(), t.as_str()))
+        .collect();
+    let there: std::collections::HashSet<&str> = existing.iter().map(String::as_str).collect();
+    let mut clashes = Vec::new();
+    for (path, _) in files {
+        match seen.insert(path.to_lowercase(), path) {
+            Some(other) if other == path && there.contains(other) => clashes.push(format!(
+                "{path} is already tracked or added by an open proposal"
+            )),
+            Some(other) if other == path => clashes.push(format!("{path} would be added twice")),
+            Some(other) => clashes.push(format!("{path} and {other} differ only in letter case")),
+            None => {}
+        }
+    }
+    for path in seen.values() {
+        let mut dir = String::new();
+        for part in path
+            .split('/')
+            .collect::<Vec<_>>()
+            .split_last()
+            .map_or(&[][..], |(_, d)| d)
+        {
+            if !dir.is_empty() {
+                dir.push('/');
+            }
+            dir.push_str(part);
+            if let Some(file) = seen.get(&dir.to_lowercase()) {
+                clashes.push(format!("{file} is a file, so {path} cannot go under it"));
+            }
+        }
+    }
+    if clashes.is_empty() {
+        Ok(())
+    } else {
+        clashes.sort();
+        Err(clashes.join("\n"))
+    }
+}
+
+/// The text of a `copy` row, read from the source.
+fn read_copy(root: &Path, path: &Path) -> Result<String, String> {
+    no_symlinks(root, path)?;
+    let from = root.join(path);
+    // Checked first: reading a FIFO would block.
+    if !std::fs::symlink_metadata(&from).is_ok_and(|m| m.is_file()) {
+        return Err(format!(
+            "{}: not a regular file; cite it instead",
+            from.display()
+        ));
+    }
+    let bytes = std::fs::read(&from).map_err(|e| format!("{}: {e}", from.display()))?;
+    String::from_utf8(bytes)
+        .map_err(|_| format!("{}: not UTF-8 text; cite it instead", from.display()))
+}
+
+/// `Import <source name>@<short commit>`.
+fn intent(plan: &Plan, commit: &str) -> String {
+    let name = plan
+        .source
+        .root
+        .file_name()
+        .map_or("source".into(), |n| n.to_string_lossy());
+    format!("Import {name}@{}", &commit[..commit.len().min(7)])
+}
+
+/// `SOURCE.md`: where the copies came from, and what stayed behind.
+fn source_note(plan: &Plan, commit: &str, in_commit: &[PathBuf]) -> String {
+    let src = &plan.source;
+    let mut text = format!(
+        "# Source\n\nImported on {} from {}",
+        today(),
+        code(&src.root.display().to_string())
+    );
+    text += &format!(" at commit `{commit}`.\n");
+    if !src.modified.is_empty() {
+        text += "\nWith uncommitted changes when planned, so not as at that commit:\n\n";
+        for m in &src.modified {
+            text += &format!("- {}\n", code(&m.display().to_string()));
+        }
+    }
+    let outside: Vec<_> = plan
+        .rows
+        .iter()
+        .filter(|r| r.action == Action::Copy)
+        .filter(|r| !in_commit.contains(&r.path))
+        .collect();
+    if !outside.is_empty() {
+        text += "\nCopied from the working tree, not in that commit (untracked or only \
+                 staged when planned):\n\n";
+        for r in outside {
+            text += &format!("- {}\n", code(&r.path.display().to_string()));
+        }
+    }
+    let (cited, untracked): (Vec<_>, Vec<_>) = plan
+        .rows
+        .iter()
+        .filter(|r| r.action == Action::Cite)
+        .partition(|r| in_commit.contains(&r.path));
+    if !cited.is_empty() {
+        text += "\nLeft in the source and cited by commit and path:\n\n";
+        for r in cited {
+            text += &format!(
+                "- {} ({})\n",
+                code(&r.path.display().to_string()),
+                plain(&r.reason)
+            );
+        }
+    }
+    if !untracked.is_empty() {
+        text += "\nNot in that commit (untracked or only staged when planned), so cited by path \
+                 only, with no fixed version:\n\n";
+        for r in untracked {
+            text += &format!(
+                "- {} ({})\n",
+                code(&r.path.display().to_string()),
+                plain(&r.reason)
+            );
+        }
+    }
+    text
+}
+
+/// `text` as a Markdown code span, fenced with more backticks than any
+/// run inside it, so a file name cannot end the span early.
+fn code(text: &str) -> String {
+    let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest + 1);
+    // Markdown strips one space from each edge of a span that starts and
+    // ends with one, and a span can't start or end with its own fence.
+    let spaced = text.starts_with(' ') && text.ends_with(' ') && !text.trim().is_empty();
+    let pad = if text.starts_with('`') || text.ends_with('`') || spaced {
+        " "
+    } else {
+        ""
+    };
+    format!("{fence}{pad}{text}{pad}{fence}")
+}
+
+/// `text` with Markdown's punctuation escaped, so a reason edited into the
+/// plan reads as the words typed, not as links or HTML.
+fn plain(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if "\\`*_[]<>#|!".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Today's date in UTC, `YYYY-MM-DD`.
+fn today() -> String {
+    jiff::Timestamp::now()
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .date()
+        .to_string()
 }

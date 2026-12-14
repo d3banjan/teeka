@@ -310,6 +310,47 @@ fn a_change_git_diff_hides_is_still_listed_as_modified() {
     }
 }
 
+/// Notes apply could not copy are planned as cite, with the reason.
+#[test]
+fn a_note_apply_could_not_copy_is_cited() {
+    let src = project();
+    let d = src.path();
+    std::fs::write(d.join("latin1.md"), b"caf\xe9\n").unwrap();
+    write(d, "SOURCE.md", "the source's own\n");
+    write(d, "odd:name.md", "colon\n");
+    write(d, ".teeka-notes/x.md", "reserved\n");
+    git(d, &["add", "-A"]);
+    git(d, &["commit", "-q", "-m", "odd notes"]);
+    let ws = tempfile::tempdir().unwrap();
+    let plan = import::plan(ws.path(), d, Path::new("projects/demo")).unwrap();
+    for (path, reason) in [
+        ("latin1.md", "not UTF-8 text"),
+        ("SOURCE.md", "named like the source note"),
+        ("odd:name.md", "a name teeka cannot store"),
+        (".teeka-notes/x.md", "a name teeka cannot store"),
+    ] {
+        let r = row(&plan, path);
+        assert_eq!(
+            (r.action, r.reason.as_str()),
+            (Action::Cite, reason),
+            "{path}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_plan_is_never_written_through_a_symlink() {
+    let src = project();
+    let ws = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::create_dir(ws.path().join(".teeka")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), ws.path().join(".teeka/imports")).unwrap();
+    let err = import::plan(ws.path(), src.path(), Path::new("projects/demo")).unwrap_err();
+    assert!(err.contains("symlink"), "{err}");
+    assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+}
+
 #[test]
 fn a_plan_refuses_a_destination_inside_the_source() {
     let ws = tempfile::tempdir().unwrap();
@@ -374,6 +415,31 @@ fn a_plan_file_with_the_highest_id_is_refused_not_wrapped() {
     std::fs::write(dir.join(format!("i{}.tsv", u64::MAX)), "").unwrap();
     let err = import::plan(ws.path(), src.path(), Path::new("projects/demo")).unwrap_err();
     assert!(err.contains("no import ID"), "{err}");
+}
+
+#[test]
+fn a_plan_refuses_a_destination_the_store_would_refuse() {
+    let src = project();
+    let ws = tempfile::tempdir().unwrap();
+    for into in ["a:b", "notes//x", "notes/./x", "notes/.teeka-x"] {
+        let err = import::plan(ws.path(), src.path(), Path::new(into)).unwrap_err();
+        assert!(err.contains("not a plain path"), "{into}: {err}");
+    }
+}
+
+#[test]
+fn a_note_named_like_another_but_for_case_is_cited() {
+    let src = project();
+    write(src.path(), "Memory.md", "one\n");
+    write(src.path(), "memory.md", "two\n");
+    git(src.path(), &["add", "Memory.md", "memory.md"]);
+    git(src.path(), &["commit", "-q", "-m", "case"]);
+    let ws = tempfile::tempdir().unwrap();
+    let plan = import::plan(ws.path(), src.path(), Path::new("projects/demo")).unwrap();
+    assert_eq!(row(&plan, "Memory.md").action, Action::Copy);
+    let second = row(&plan, "memory.md");
+    assert_eq!(second.action, Action::Cite);
+    assert!(second.reason.contains("letter case"), "{}", second.reason);
 }
 
 #[test]

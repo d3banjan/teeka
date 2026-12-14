@@ -21,12 +21,24 @@ flowchart LR
    an action and a reason. Nothing is copied. The source is the top of a
    git repository; the workspace may not be inside it, and the
    destination may not overlap it. The plan is a TSV file, so it
-   can be reviewed and edited.
+   can be reviewed and edited; a source holding a file whose name has a
+   tab or line break cannot be planned until it is renamed.
 2. **Review the plan.** A person reads it, settles every `review` row as
-   `copy` or `cite`, and changes any other row. The plan file is the
-   approval: apply does exactly what it says.
+   `copy` or `cite`, and changes any other row. Every source file keeps
+   exactly one row, and nothing else gets one: apply refuses a plan that
+   lost, doubled or invented a row. The plan file is the approval: apply
+   does exactly what it says.
 3. **Apply.** Opens one proposal, `Import <name>@<commit>`, that adds each
-   `copy` row (read from the source, never moved) and a `SOURCE.md`.
+   `copy` row (read from the source, never moved) and a `SOURCE.md`. If
+   the source's commit, its set of uncommitted files, or any file outside
+   the commit changed since the plan, apply refuses and asks for a new
+   plan. Two open imports can't add the same path, or both create the
+   same new folder: approve or deny the first. Apply
+   stages every file at once, one patch per file: if it fails or is
+   stopped, the proposal holds none of them. It refuses files that could not
+   sit on disk beside the workspace's and every open proposal's: two names
+   that differ only in letter case (one file on macOS and Windows), or a
+   file where another path needs a folder.
 4. **Approve** with `teeka approve`, as for any other change. The files are
    written then, read-only like every approved file.
 
@@ -66,18 +78,24 @@ review	scratch/notes-0505.md	untracked
 ```
 
 - `copy`: added on the import proposal at the same relative path under
-  `into`. It must be UTF-8 text.
+  `into`. It must be UTF-8 text. A copy of an untracked or only staged
+  file is not in that commit, so `SOURCE.md` lists it apart.
 - `cite`: stays in the source; cited by commit and path. Code, config,
-  data, generated files, submodules, symlinks.
+  data, generated files, submodules, symlinks. An untracked or only
+  staged file left as `cite` is not in that commit, so `SOURCE.md` lists
+  it apart, cited by path only.
 - `review`: undecided. Apply refuses the plan until none are left.
 
-The defaults are deliberately plain: a tracked `.md` file is `copy`; a
-submodule, a symlink (which could point outside the source), a file with
-an unresolved merge conflict (its copy may hold conflict markers), a file
+The defaults are deliberately plain: a tracked `.md` file is `copy`
+(unless apply could not copy it: not UTF-8, a name teeka cannot store,
+`SOURCE.md` or a folder of that name, in any case, or a name that differs
+from an earlier copy's only in letter case); a submodule, a
+symlink (which could point outside the source), a file with an
+unresolved merge conflict (its copy may hold conflict markers), a file
 deleted in the working tree or the index, or any other tracked file is
-`cite`; and an untracked (not ignored) file is `review`. Project-specific
-calls, such as a generated note to cite or a JSON record to copy, are
-edits to the plan.
+`cite`; and an untracked (not ignored) file is `review`.
+Project-specific calls, such as a generated note to cite or a JSON
+record to copy, are edits to the plan.
 
 `commit` is the source's full commit hash (shortened above). `modified`
 lists tracked files with uncommitted changes, whose copies are not at
