@@ -61,6 +61,8 @@ pub struct Change<'a> {
 #[derive(Clone, Debug, Default)]
 pub struct Log {
     entries: Vec<Entry>,
+    /// Lines for a key or layer this build doesn't know, one note each.
+    skipped: Vec<String>,
 }
 
 impl Log {
@@ -69,6 +71,11 @@ impl Log {
     /// then, its `was` included; the first that is not is named and
     /// refused, since a log edited by hand can't be trusted as an audit
     /// trail.
+    ///
+    /// A line for a key or layer this build doesn't know (one written by
+    /// a newer teeka, or for a key since renamed or removed) is skipped
+    /// rather than refused, and noted in [`Log::skipped`]; it stays in the
+    /// file, since a change rewrites the file with every line it had.
     pub fn parse(text: &str) -> Result<Log, String> {
         let mut log = Log::default();
         for (n, line) in text.lines().enumerate() {
@@ -76,10 +83,22 @@ impl Log {
                 continue;
             }
             let at = |e: String| format!("settings log line {}: {e}", n + 1);
-            let entry: Entry = serde_json::from_str(line).map_err(|e| at(e.to_string()))?;
+            let raw: serde_json::Value =
+                serde_json::from_str(line).map_err(|e| at(e.to_string()))?;
+            if let Some(why) = unknown(&raw) {
+                log.skipped.push(at(format!("skipped, {why}")));
+                continue;
+            }
+            let entry: Entry = serde_json::from_value(raw).map_err(|e| at(e.to_string()))?;
             log.push(entry).map_err(at)?;
         }
         Ok(log)
+    }
+
+    /// The lines [`Log::parse`] skipped because this build doesn't know
+    /// their key or layer, each naming its line.
+    pub fn skipped(&self) -> &[String] {
+        &self.skipped
     }
 
     /// The value `layer` holds for `key`, if any.
@@ -135,6 +154,21 @@ impl Log {
         }
         self.entries.push(entry);
         Ok(())
+    }
+}
+
+/// Why a line read from the log is not for this build: a key it doesn't
+/// know, or a layer it doesn't know. `None` for a line it should check,
+/// so a layer that isn't even a string is refused, not skipped.
+fn unknown(raw: &serde_json::Value) -> Option<String> {
+    let name = raw.get("key")?.as_str()?;
+    if key(name).is_none() {
+        return Some(format!("unknown setting {name}"));
+    }
+    let layer = raw.get("layer").filter(|l| l.is_string())?;
+    match serde_json::from_value::<Layer>(layer.clone()) {
+        Ok(_) => None,
+        Err(_) => Some(format!("{name}: unknown layer {layer}")),
     }
 }
 

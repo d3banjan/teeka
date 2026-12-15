@@ -197,6 +197,32 @@ fn history_keeps_one_change_per_line_whatever_the_reason_holds() {
 }
 
 #[test]
+fn lines_a_newer_teeka_wrote_are_named_kept_and_do_not_block_changes() {
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::create_dir(ws.path().join(".teeka")).unwrap();
+    let newer = r#"{"at":"t","key":"dedupe.renamed_later","layer":"user","value":0.5,"was":null,"by":"me","why":"ok"}"#;
+    std::fs::write(
+        ws.path().join(".teeka/settings.jsonl"),
+        format!("{newer}\n"),
+    )
+    .unwrap();
+    let o = teeka(ws.path(), &["settings", "get", CUTOFF]);
+    assert_eq!(stdout(&o), "0.34\n");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("line 1") && err.contains("dedupe.renamed_later"),
+        "{err}"
+    );
+    stdout(&teeka(
+        ws.path(),
+        &["settings", "set", CUTOFF, "0.5", "-m", "why"],
+    ));
+    let log = std::fs::read_to_string(ws.path().join(".teeka/settings.jsonl")).unwrap();
+    assert!(log.starts_with(newer), "{log}");
+    assert_eq!(log.lines().count(), 2, "{log}");
+}
+
+#[test]
 fn tune_is_not_implemented_yet() {
     let ws = tempfile::tempdir().unwrap();
     let o = teeka(ws.path(), &["tune"]);
