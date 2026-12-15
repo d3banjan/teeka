@@ -478,3 +478,32 @@ fn a_file_name_starting_with_a_quote_is_planned() {
     assert!(plan.source.modified.contains(&"\"note.md".into()));
     assert!(!plan.source.modified.contains(&"back\\slash.md".into()));
 }
+
+#[test]
+fn a_note_named_like_another_but_for_unicode_form_is_cited() {
+    // macOS keeps `e` plus a combining accent and `é` as one name.
+    // An NFD destination is kept in NFC, as apply will write it.
+    let src = project();
+    let ws = tempfile::tempdir().unwrap();
+    let plan = import::plan(ws.path(), src.path(), Path::new("caf\u{65}\u{301}")).unwrap();
+    assert_eq!(plan.into, Path::new("caf\u{e9}"));
+    let src = project();
+    write(src.path(), "cafe\u{301}.md", "decomposed\n");
+    write(src.path(), "caf\u{e9}.md", "composed\n");
+    write(src.path(), "re\u{301}sume\u{301}.md", "alone\n");
+    // The micro sign and Greek mu are one letter once case is folded.
+    write(src.path(), "\u{b5}m.md", "micro sign\n");
+    write(src.path(), "\u{3bc}m.md", "greek mu\n");
+    git(src.path(), &["add", "-A"]);
+    git(src.path(), &["commit", "-q", "-m", "unicode"]);
+    let ws = tempfile::tempdir().unwrap();
+    let plan = import::plan(ws.path(), src.path(), Path::new("projects/demo")).unwrap();
+    assert_eq!(row(&plan, "cafe\u{301}.md").action, Action::Copy);
+    let second = row(&plan, "caf\u{e9}.md");
+    assert_eq!(second.action, Action::Cite);
+    assert!(second.reason.contains("Unicode form"), "{}", second.reason);
+    assert_eq!(row(&plan, "\u{b5}m.md").action, Action::Copy);
+    assert_eq!(row(&plan, "\u{3bc}m.md").action, Action::Cite);
+    // A decomposed name alone is copied; apply stores it composed.
+    assert_eq!(row(&plan, "re\u{301}sume\u{301}.md").action, Action::Copy);
+}

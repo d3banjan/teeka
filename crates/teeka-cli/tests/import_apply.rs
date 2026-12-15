@@ -639,3 +639,43 @@ fn importing_again_after_approval_says_the_files_are_already_there() {
     );
     assert!(!err.contains("twice"), "{err}");
 }
+
+#[test]
+fn a_copy_is_stored_under_its_name_in_unicode_nfc() {
+    let src = project();
+    let d = src.path();
+    write(d, "re\u{301}sume\u{301}.md", "decomposed\n");
+    write(d, "cafe\u{301}.md", "decomposed\n");
+    write(d, "caf\u{e9}.md", "composed\n");
+    git(d, &["add", "-A"]);
+    git(d, &["commit", "-q", "-m", "unicode"]);
+    let ws = tempfile::tempdir().unwrap();
+    let plan = settled_plan(ws.path(), d);
+    let done = import::apply(ws.path(), &plan).unwrap();
+    let store = Store::open(ws.path()).unwrap();
+    let changed = store.changed_paths(done.proposal).unwrap();
+    assert!(
+        changed.contains(&"projects/demo/r\u{e9}sum\u{e9}.md".to_string()),
+        "{changed:?}"
+    );
+    // The source note keeps the name as the source spells it.
+    let note = store
+        .render("projects/demo/SOURCE.md", Channel::Proposal(done.proposal))
+        .unwrap()
+        .text();
+    assert!(note.contains("re\u{301}sume\u{301}.md"), "{note}");
+
+    // Both spellings of `café` set to copy would be one file on macOS.
+    let ws = tempfile::tempdir().unwrap();
+    let mut plan = settled_plan(ws.path(), d);
+    for row in &mut plan.rows {
+        if row.path == Path::new("caf\u{e9}.md") {
+            row.action = Action::Copy;
+        }
+    }
+    let err = import::apply(ws.path(), &plan).unwrap_err();
+    assert!(
+        err.contains("cafe\u{301}.md and caf\u{e9}.md differ only in Unicode form"),
+        "{err}"
+    );
+}

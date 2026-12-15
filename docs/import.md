@@ -37,8 +37,12 @@ flowchart LR
    stages every file at once, one patch per file: if it fails or is
    stopped, the proposal holds none of them. It refuses files that could not
    sit on disk beside the workspace's and every open proposal's: two names
-   that differ only in letter case (one file on macOS and Windows), or a
-   file where another path needs a folder.
+   that differ only in letter case (one file on macOS and Windows) or
+   Unicode form (one file on macOS), or a file where another path needs a
+   folder. Names are stored
+   in Unicode NFC, the form every system keeps as it is: `café.md` spelt
+   `e` plus a combining accent in the source is copied as `café.md` with
+   one `é`.
 4. **Approve** with `teeka approve`, as for any other change. The files are
    written then, read-only like every approved file. Approve never writes
    through a symlink. If it stops partway after approving, `teeka write`
@@ -91,7 +95,7 @@ review	scratch/notes-0505.md	untracked
 The defaults are deliberately plain: a tracked `.md` file is `copy`
 (unless apply could not copy it: not UTF-8, a name teeka cannot store,
 `SOURCE.md` or a folder of that name, in any case, or a name that differs
-from an earlier copy's only in letter case); a submodule, a
+from an earlier copy's only in letter case or Unicode form); a submodule, a
 symlink (which could point outside the source), a file with an
 unresolved merge conflict (its copy may hold conflict markers), a file
 deleted in the working tree or the index, or any other tracked file is
@@ -112,5 +116,6 @@ lists tracked files with uncommitted changes, whose copies are not at
 ## SOURCE.md
 
 Added by apply under `into`: the source path and commit, the modified
-files, the date, and the `cite` rows, so the copied notes can point at
-what stayed behind.
+files, the date, the `cite` rows, so the copied notes can point at
+what stayed behind, and any copy whose source name is not in Unicode NFC
+(git knows it by the source's spelling).

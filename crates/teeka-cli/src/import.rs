@@ -88,6 +88,8 @@ pub struct Applied {
 /// workspace nor overlaps the destination; files it ignores are left out.
 pub fn plan(workspace: &Path, source: &Path, into: &Path) -> Result<Plan, String> {
     check_into(into)?;
+    // In NFC, as apply writes it, so every check sees the same spelling.
+    let into = &PathBuf::from(teeka_store::canonical(&into.to_string_lossy()));
     check_source(workspace, source, into)?;
     let commit = git(source, &["rev-parse", "HEAD"])?.trim().to_string();
     let modified = modified_files(source)?;
@@ -120,7 +122,8 @@ pub fn plan(workspace: &Path, source: &Path, into: &Path) -> Result<Plan, String
             (Action::Cite, "not a regular file in the working tree")
         } else if path.ends_with(".md") {
             // Checked here, so apply does not refuse a default plan.
-            if teeka_store::check_path(path).is_err() {
+            // Apply stores the name in NFC; the source may spell it NFD.
+            if teeka_store::check_path(&teeka_store::canonical(path)).is_err() {
                 (Action::Cite, "a name teeka cannot store")
             } else if path
                 .split('/')
@@ -173,15 +176,19 @@ pub fn plan(workspace: &Path, source: &Path, into: &Path) -> Result<Plan, String
             reason: "untracked".into(),
         });
     }
-    // Two copies whose names differ only in letter case would be one
-    // file on macOS and Windows, and apply refuses them: cite the later.
+    // Two copies whose names differ only in letter case (one file on macOS
+    // and Windows) or Unicode form (one on macOS) cannot both be written,
+    // and apply refuses them: cite the later.
     let mut first: HashMap<String, PathBuf> = HashMap::new();
     for row in rows.iter_mut().filter(|r| r.action == Action::Copy) {
-        let key = row.path.to_string_lossy().to_lowercase();
+        let key = fold(&row.path.to_string_lossy());
         match first.get(&key) {
             Some(other) => {
                 row.action = Action::Cite;
-                row.reason = format!("differs from {} only in letter case", other.display());
+                row.reason = format!(
+                    "differs from {} only in letter case or Unicode form",
+                    other.display()
+                );
             }
             None => {
                 first.insert(key, row.path.clone());
@@ -308,7 +315,7 @@ impl Plan {
                 });
             }
         }
-        let into = PathBuf::from(into.ok_or("no `# into:` line")?);
+        let into = PathBuf::from(teeka_store::canonical(&into.ok_or("no `# into:` line")?));
         check_into(&into)?;
         Ok(Plan {
             id,
@@ -353,7 +360,7 @@ fn check_into(into: &Path) -> Result<(), String> {
     // apply would refuse for every copy.
     if into
         .to_str()
-        .is_some_and(|s| teeka_store::check_path(s).is_ok())
+        .is_some_and(|s| teeka_store::check_path(&teeka_store::canonical(s)).is_ok())
     {
         Ok(())
     } else {
@@ -538,11 +545,11 @@ fn check_source(workspace: &Path, source: &Path, into: &Path) -> Result<(), Stri
     Ok(())
 }
 
-/// Whether `path` is `dir` or under it, ignoring letter case: on macOS and
-/// Windows `vendor/lean` is `vendor/Lean`, and refusing a near miss on
-/// Linux costs little.
+/// Whether `path` is `dir` or under it, ignoring letter case and Unicode
+/// form: on macOS and Windows `vendor/lean` is `vendor/Lean`, and refusing
+/// a near miss on Linux costs little.
 fn within(path: &Path, dir: &Path) -> bool {
-    let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+    let lower = |p: &Path| PathBuf::from(fold(&p.to_string_lossy()));
     lower(path).starts_with(lower(dir))
 }
 
@@ -681,14 +688,26 @@ pub fn apply(workspace: &Path, plan: &Plan) -> Result<Applied, String> {
             .components()
             .map(|c| utf8(Path::new(c.as_os_str())))
             .collect::<Result<_, _>>()?;
-        Ok(format!("{into}/{}", rel.join("/")))
+        // In NFC, as the store keeps names; SOURCE.md keeps the source's.
+        Ok(teeka_store::canonical(&format!("{into}/{}", rel.join("/"))))
     };
     let mut files = Vec::new();
     // Every copy that cannot be made, at once, so one run names them all.
     let mut refused = Vec::new();
+    // Two source names that are one name in NFC.
+    let mut spelt: HashMap<String, &Path> = HashMap::new();
     for row in plan.rows.iter().filter(|r| r.action == Action::Copy) {
+        let to = dest(&row.path)?;
+        if let Some(other) = spelt.insert(to.clone(), &row.path) {
+            refused.push(format!(
+                "{} and {} differ only in Unicode form",
+                other.display(),
+                row.path.display()
+            ));
+            continue;
+        }
         match read_copy(&plan.source.root, &row.path) {
-            Ok(text) => files.push((dest(&row.path)?, text)),
+            Ok(text) => files.push((to, text)),
             Err(e) => refused.push(e),
         }
     }
@@ -840,17 +859,14 @@ fn shown<'a>(paths: impl ExactSizeIterator<Item = &'a Path>) -> String {
 
 /// Refuse new files (copies and `SOURCE.md`) that cannot all sit on disk
 /// beside each other and the `existing` files: two paths that differ only
-/// in letter case (one file on macOS and Windows), or a file where another
-/// path needs a folder.
+/// in letter case (one file on macOS and Windows) or Unicode form (one on
+/// macOS), or a file where another path needs a folder.
 fn check_clashes(files: &[(String, String)], existing: &[String]) -> Result<(), String> {
-    let mut seen: HashMap<String, &str> = existing
-        .iter()
-        .map(|t| (t.to_lowercase(), t.as_str()))
-        .collect();
+    let mut seen: HashMap<String, &str> = existing.iter().map(|t| (fold(t), t.as_str())).collect();
     let there: std::collections::HashSet<&str> = existing.iter().map(String::as_str).collect();
     let mut clashes = Vec::new();
     for (path, _) in files {
-        match seen.insert(path.to_lowercase(), path) {
+        match seen.insert(fold(path), path) {
             Some(other) if other == path && there.contains(other) => clashes.push(format!(
                 "{path} is already tracked or added by an open proposal"
             )),
@@ -871,7 +887,7 @@ fn check_clashes(files: &[(String, String)], existing: &[String]) -> Result<(), 
                 dir.push('/');
             }
             dir.push_str(part);
-            if let Some(file) = seen.get(&dir.to_lowercase()) {
+            if let Some(file) = seen.get(&fold(&dir)) {
                 clashes.push(format!("{file} is a file, so {path} cannot go under it"));
             }
         }
@@ -882,6 +898,14 @@ fn check_clashes(files: &[(String, String)], existing: &[String]) -> Result<(), 
         clashes.sort();
         Err(clashes.join("\n"))
     }
+}
+
+/// `name` with letter case and Unicode form left out, as macOS compares
+/// names (Windows ignores case only). Upper then lower case, so letters
+/// with two lower-case forms, such as `µ` and `μ` or `ς` and `σ`, fold
+/// to one.
+fn fold(name: &str) -> String {
+    teeka_store::canonical(&name.to_uppercase().to_lowercase())
 }
 
 /// The text of a `copy` row, read from the source.
@@ -935,6 +959,24 @@ fn source_note(plan: &Plan, commit: &str, in_commit: &[PathBuf]) -> String {
         text += "\nCopied from the working tree, not in that commit (untracked or only \
                  staged when planned):\n\n";
         for r in outside {
+            text += &format!("- {}\n", code(&r.path.display().to_string()));
+        }
+    }
+    // The copy's name is in NFC; git knows the file by the source's
+    // spelling, which looks the same but is not byte for byte.
+    let respelt: Vec<_> = plan
+        .rows
+        .iter()
+        .filter(|r| r.action == Action::Copy)
+        .filter(|r| {
+            let name = r.path.to_string_lossy();
+            teeka_store::canonical(&name) != name
+        })
+        .collect();
+    if !respelt.is_empty() {
+        text += "\nCopied under the name in Unicode NFC; the source spells it \
+                 another way:\n\n";
+        for r in respelt {
             text += &format!("- {}\n", code(&r.path.display().to_string()));
         }
     }

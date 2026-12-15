@@ -1875,7 +1875,8 @@ fn not_a_symlink(path: &Path) -> Result<()> {
 /// A workspace may be synced to any system, so names Windows cannot hold
 /// are refused too: the characters `<>:"|?*\` and control characters, a
 /// name ending in `.` or a space, and the device names (`CON`, `NUL`,
-/// `COM1` and so on, with any extension).
+/// `COM1` and so on, with any extension). The path must be in Unicode NFC
+/// (see [`canonical`]).
 pub fn check_path(path: &str) -> Result<()> {
     let plain = |c: &str| {
         !c.is_empty()
@@ -1887,7 +1888,7 @@ pub fn check_path(path: &str) -> Result<()> {
             && !windows_device(c)
             && !reserved(c)
     };
-    if path.split('/').all(plain) {
+    if path.split('/').all(plain) && unicode_normalization::is_nfc(path) {
         Ok(())
     } else {
         Err(Error::BadPath(path.into()))
@@ -1914,6 +1915,14 @@ fn reserved(name: &str) -> bool {
         || stem
             .strip_prefix("teeka~")
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// `path` in Unicode NFC, the form the store accepts: macOS treats `é`
+/// written as `e` plus a combining accent (NFD) and as one character as
+/// one name, and NFC is the form every system keeps as it is.
+pub fn canonical(path: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    path.nfc().collect()
 }
 
 /// Whether `name` is a Windows device name (`CON`, `PRN`, `AUX`, `NUL`,
