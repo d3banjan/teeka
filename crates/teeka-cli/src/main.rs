@@ -203,6 +203,28 @@ fn status() -> Result<(), String> {
     Ok(())
 }
 
+/// Split `-m WHY`, wherever it stands, from a command's other arguments,
+/// which must number `N`. `None` for the reason when there is no `-m`.
+fn with_reason<'a, const N: usize>(
+    args: &[&'a str],
+) -> Result<([&'a str; N], Option<&'a str>), String> {
+    let mut rest = Vec::new();
+    let mut why = None;
+    let mut args = args.iter();
+    while let Some(&a) = args.next() {
+        if a == "-m" {
+            let reason = args.next().ok_or("-m needs a reason after it")?;
+            if why.replace(*reason).is_some() {
+                return Err("give -m once".into());
+            }
+        } else {
+            rest.push(a);
+        }
+    }
+    let rest: [&str; N] = rest.try_into().map_err(|_| USAGE.to_string())?;
+    Ok((rest, why))
+}
+
 /// `teeka settings ...`, in the current directory as the workspace.
 fn settings(args: &[&str]) -> Result<(), String> {
     use teeka_cli::settings::{now, read, record};
@@ -268,7 +290,9 @@ fn settings(args: &[&str]) -> Result<(), String> {
             }
             println!("{}", r.value);
         }
-        ["set", name, value, "-m", why] => {
+        ["set", rest @ ..] => {
+            let ([name, value], why) = with_reason(rest)?;
+            let why = why.ok_or_else(|| format!("{name}: a change needs a reason (-m WHY)"))?;
             let value: f64 = value
                 .parse()
                 .map_err(|_| format!("{name}: not a number: {value}"))?;
@@ -281,7 +305,9 @@ fn settings(args: &[&str]) -> Result<(), String> {
                 },
             )?;
         }
-        ["unset", name, "-m", why] => {
+        ["unset", rest @ ..] => {
+            let ([name], why) = with_reason(rest)?;
+            let why = why.ok_or_else(|| format!("{name}: a change needs a reason (-m WHY)"))?;
             let at = now();
             record(
                 workspace,

@@ -257,3 +257,43 @@ fn a_stored_value_outside_today_s_range_is_named_and_falls_back() {
         "0.5\n"
     );
 }
+
+#[test]
+fn a_change_without_a_reason_says_so_and_m_goes_anywhere() {
+    let ws = tempfile::tempdir().unwrap();
+    for args in [
+        &["settings", "set", CUTOFF, "0.45"][..],
+        &["settings", "set", CUTOFF, "0.45", "-m"],
+        &["settings", "unset", CUTOFF],
+    ] {
+        let o = teeka(ws.path(), args);
+        assert!(!o.status.success(), "{args:?}");
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(err.contains("needs a reason"), "{args:?}: {err}");
+        assert!(!err.contains("usage"), "{args:?}: {err}");
+    }
+    stdout(&teeka(
+        ws.path(),
+        &[
+            "settings",
+            "set",
+            "-m",
+            "too many false merges",
+            CUTOFF,
+            "0.45",
+        ],
+    ));
+    stdout(&teeka(
+        ws.path(),
+        &["settings", "set", CUTOFF, "-m", "fewer", "0.5"],
+    ));
+    stdout(&teeka(
+        ws.path(),
+        &["settings", "unset", "-m", "default is fine", CUTOFF],
+    ));
+    let history = stdout(&teeka(ws.path(), &["settings", "history", CUTOFF]));
+    assert_eq!(history.lines().count(), 3, "{history}");
+    assert!(history.contains("too many false merges"), "{history}");
+    assert!(history.contains("- -> 0.45"), "{history}");
+    assert!(history.contains("0.45 -> 0.5"), "{history}");
+}
