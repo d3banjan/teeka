@@ -61,3 +61,20 @@ fn names_windows_cannot_hold_are_refused() {
         store.track(path, "x\n").unwrap();
     }
 }
+
+#[test]
+fn names_not_in_unicode_nfc_are_refused() {
+    // `é` as `e` plus a combining accent (NFD) and as one character (NFC)
+    // are one name to macOS; NFC is the form every system keeps as it is.
+    let ws = tempfile::tempdir().unwrap();
+    let mut store = Store::open(ws.path()).unwrap();
+    assert!(matches!(
+        store.track("notes/cafe\u{301}.md", "x\n"),
+        Err(Error::BadPath(_))
+    ));
+    assert_eq!(
+        teeka_store::canonical("cafe\u{301}/a\u{30a}.md"),
+        "caf\u{e9}/\u{e5}.md"
+    );
+    store.track("notes/caf\u{e9}.md", "x\n").unwrap();
+}
