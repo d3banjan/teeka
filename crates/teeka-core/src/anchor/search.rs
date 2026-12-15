@@ -135,6 +135,70 @@ pub(crate) fn best_fuzzy(
         .map(|(_, r)| r)
 }
 
+/// Characters of a quote's own edge that must still match for that edge to
+/// count as untouched.
+const EDGE: usize = 8;
+/// Slack, beyond half the quote's length, for how far an edge may move.
+/// EDGE and SLACK are the values the teeka-bench prototype was measured with.
+const SLACK: usize = 16;
+
+/// Move the edges of an approximate match to where the stored context says
+/// the span begins and ends.
+///
+/// Approximate search finds a span about as long as the old quote, so an edit
+/// that grew or shrank the text at an edge leaves that edge mid-edit. An edge
+/// moves only when the quote's own first (or last) characters no longer match
+/// there, and only to the single exact occurrence of the stored prefix (or
+/// suffix) within half the quote's length plus [`SLACK`] of it.
+/// Whitespace the quote does not have at an edge is then trimmed.
+pub(crate) fn snap_edges(
+    t: &[char],
+    exact: &[char],
+    prefix: &[char],
+    suffix: &[char],
+    span: Range<usize>,
+) -> Range<usize> {
+    let (s, e) = (span.start, span.end);
+    if t[s..e] == *exact {
+        return span;
+    }
+    let k = EDGE.min(exact.len());
+    let reach = exact.len() / 2 + SLACK;
+    let has_text = |c: &[char]| c.iter().any(|x| !x.is_whitespace());
+    let (mut ns, mut ne) = (s, e);
+    if has_text(prefix) && !t[s..].starts_with(&exact[..k]) {
+        // Candidate prefix starts: within `reach` of where it sat before.
+        let lo = s.saturating_sub(prefix.len() + reach);
+        let hi = (s + reach).saturating_sub(prefix.len()).min(t.len());
+        let hits: Vec<usize> = (lo..=hi)
+            .filter(|&i| t[i..].starts_with(prefix))
+            .map(|i| i + prefix.len())
+            .collect();
+        if let [h] = hits[..] {
+            ns = h;
+        }
+    }
+    if has_text(suffix) && !t[..e].ends_with(&exact[exact.len() - k..]) {
+        let lo = e.saturating_sub(reach);
+        let hi = (e + reach).min(t.len());
+        let hits: Vec<usize> = (lo..=hi).filter(|&i| t[i..].starts_with(suffix)).collect();
+        if let [h] = hits[..] {
+            ne = h;
+        }
+    }
+    if !exact.first().is_some_and(|c| c.is_whitespace()) {
+        while ns < ne && t[ns].is_whitespace() {
+            ns += 1;
+        }
+    }
+    if !exact.last().is_some_and(|c| c.is_whitespace()) {
+        while ne > ns && t[ne - 1].is_whitespace() {
+            ne -= 1;
+        }
+    }
+    if ns < ne { ns..ne } else { span }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
