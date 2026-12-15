@@ -100,7 +100,8 @@ const USAGE: &str = "usage:
   teeka settings get KEY
   teeka settings set KEY VALUE -m WHY
   teeka settings unset KEY -m WHY
-  teeka settings history KEY";
+  teeka settings history KEY
+  teeka tune (not implemented yet)";
 
 /// `teeka import ...`, run in the current directory as the workspace.
 fn import(args: &[&str]) -> Result<(), String> {
@@ -313,6 +314,8 @@ fn main() -> ExitCode {
         ["write"] => write(),
         ["status"] => status(),
         ["settings", rest @ ..] => settings(rest),
+        // Scaffolding: #13 refits tuned settings from logged cases here.
+        ["tune"] => Err("teeka tune is not implemented yet (d3banjan/teeka#13)".into()),
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);

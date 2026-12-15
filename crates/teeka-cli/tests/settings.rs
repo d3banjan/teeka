@@ -195,3 +195,11 @@ fn history_keeps_one_change_per_line_whatever_the_reason_holds() {
         "{history}"
     );
 }
+
+#[test]
+fn tune_is_not_implemented_yet() {
+    let ws = tempfile::tempdir().unwrap();
+    let o = teeka(ws.path(), &["tune"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("not implemented"));
+}
