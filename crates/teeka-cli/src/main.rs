@@ -227,7 +227,7 @@ fn with_reason<'a, const N: usize>(
 
 /// `teeka settings ...`, in the current directory as the workspace.
 fn settings(args: &[&str]) -> Result<(), String> {
-    use teeka_cli::settings::{now, read, record};
+    use teeka_cli::settings::{read, record};
     use teeka_settings::{Change, KEYS, Layer, Source, resolve};
     let workspace = Path::new(".");
     // Lines a newer teeka wrote, or for a key since removed, are kept in
@@ -235,7 +235,6 @@ fn settings(args: &[&str]) -> Result<(), String> {
     for note in read(workspace)?.skipped() {
         eprintln!("teeka: {note}");
     }
-    let at = now();
     let user = |key, value, why| Change {
         key,
         layer: Layer::User,
@@ -243,7 +242,6 @@ fn settings(args: &[&str]) -> Result<(), String> {
         by: "teeka settings",
         why,
         evidence: None,
-        at: &at,
     };
     let fmt = |v: Option<f64>| v.map_or("-".to_string(), |v| v.to_string());
     // Keeps a reason with tabs or line breaks on its own line.
@@ -296,26 +294,12 @@ fn settings(args: &[&str]) -> Result<(), String> {
             let value: f64 = value
                 .parse()
                 .map_err(|_| format!("{name}: not a number: {value}"))?;
-            let at = now();
-            record(
-                workspace,
-                Change {
-                    at: &at,
-                    ..user(name, Some(value), why)
-                },
-            )?;
+            record(workspace, user(name, Some(value), why))?;
         }
         ["unset", rest @ ..] => {
             let ([name], why) = with_reason(rest)?;
             let why = why.ok_or_else(|| format!("{name}: a change needs a reason (-m WHY)"))?;
-            let at = now();
-            record(
-                workspace,
-                Change {
-                    at: &at,
-                    ..user(name, None, why)
-                },
-            )?;
+            record(workspace, user(name, None, why))?;
         }
         ["history", name] => {
             let log = read(workspace)?;

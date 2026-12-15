@@ -61,8 +61,9 @@ impl Drop for Lock<'_> {
 }
 
 /// Check `change` against the log and append it, under the settings
-/// lock. The file is replaced whole, so a crash leaves either the old log
-/// or the new one.
+/// lock. Its time is taken once the lock is held, so the log's times
+/// follow its line order. The file is replaced whole, so a crash leaves
+/// either the old log or the new one.
 pub fn record(workspace: &Path, change: Change) -> Result<(), String> {
     let path = workspace.join(LOG_PATH);
     let root = Root::create(workspace).map_err(|e| format!("{}: {e}", workspace.display()))?;
@@ -72,7 +73,7 @@ pub fn record(workspace: &Path, change: Change) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", path.display()))?
         .unwrap_or_default();
     let mut log = Log::parse(&text)?;
-    let line = log.record(change)?;
+    let line = log.record(change, &now())?;
     // A last line written without its newline (by hand, or by another
     // tool) stays a line of its own.
     if !text.is_empty() && !text.ends_with('\n') {
@@ -84,7 +85,7 @@ pub fn record(workspace: &Path, change: Change) -> Result<(), String> {
 }
 
 /// Now, on this machine's clock and in its time zone, as RFC 3339.
-pub fn now() -> String {
+fn now() -> String {
     let now = jiff::Zoned::now();
     now.timestamp()
         .display_with_offset(now.offset())

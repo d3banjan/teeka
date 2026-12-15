@@ -155,6 +155,13 @@ fn concurrent_changes_are_all_kept() {
     }
     let history = stdout(&teeka(ws.path(), &["settings", "history", CUTOFF]));
     assert_eq!(history.lines().count(), 8, "{history}");
+    // Each change is stamped once it holds the lock, so the times follow
+    // the order of the lines.
+    let times: Vec<jiff::Timestamp> = history
+        .lines()
+        .map(|l| l.split('\t').next().unwrap().parse().unwrap())
+        .collect();
+    assert!(times.is_sorted(), "{history}");
     assert!(!ws.path().join(".teeka/settings.lock").exists());
 }
 
