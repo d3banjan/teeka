@@ -37,7 +37,7 @@ const CHANGE_CACHE: usize = 64;
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("io: {0}")]
-    Io(#[from] std::io::Error),
+    Io(std::io::Error),
     #[error("pristine: {0}")]
     Pristine(String),
     #[error("not a plain path inside the workspace: {0:?}")]
@@ -206,10 +206,23 @@ impl Proposal {
     }
 }
 
+impl From<std::io::Error> for Error {
+    /// A symlink the store's file handle refused is [`Error::Symlink`].
+    fn from(e: std::io::Error) -> Error {
+        match handle::symlink_in(&e) {
+            Some(link) => Error::Symlink(link.to_path_buf()),
+            None => Error::Io(e),
+        }
+    }
+}
+
 /// A workspace's store: the pijul pristine (a cache, rebuildable from the
 /// change files) and the content-addressed change files (the truth).
 pub struct Store {
     root: PathBuf,
+    /// The workspace, opened once: the store's own files are read and
+    /// written through it, never through a symlink.
+    files: handle::Root,
     pristine: Pristine,
     changes: FileSystem,
 }
@@ -239,12 +252,17 @@ impl Rendered {
 }
 
 impl Store {
-    /// Open the store of the workspace at `root`, creating `.teeka/` on
-    /// first use.
+    /// Open the store of the workspace at `root`, creating `root` and
+    /// `.teeka/` on first use. `root` itself must not be a symlink; folders
+    /// above it may be.
     pub fn open(root: impl AsRef<Path>) -> Result<Store> {
         let root = root.as_ref().to_path_buf();
         let dir = root.join(STORE_DIR);
-        // A symlink here could send the store's writes anywhere.
+        let files = handle::Root::create(&root)?;
+        // A symlink here could send the store's writes anywhere: refused
+        // up front. pijul opens `pristine` and `changes` by path itself;
+        // the store's other files go through `files`, which never follows
+        // one.
         for part in [
             "",
             "pristine",
@@ -269,6 +287,7 @@ impl Store {
         let changes = FileSystem::from_changes(changes_dir, CHANGE_CACHE);
         let mut store = Store {
             root,
+            files,
             pristine,
             changes,
         };
@@ -279,6 +298,13 @@ impl Store {
         Ok(store)
     }
 
+    /// The workspace folder as the store opened it. Files written beside
+    /// the store go through this handle, so they land in the same folder
+    /// the store checks, even if the path is swapped in between.
+    pub fn files(&self) -> &handle::Root {
+        &self.files
+    }
+
     /// Close any proposal whose staged patches are all in the log: an
     /// approve that stopped before it removed the proposal file.
     fn close_approved(&self) -> Result<()> {
@@ -286,7 +312,7 @@ impl Store {
         for p in self.proposals()? {
             let proposal = self.proposal(p)?;
             if !proposal.patches.is_empty() && proposal.patches.iter().all(|h| log.contains(h)) {
-                std::fs::remove_file(self.proposal_path(p))?;
+                self.files.remove_file(&proposal_rel(p))?;
             }
         }
         Ok(())
@@ -518,7 +544,7 @@ impl Store {
             // until teeka writes it, and not teeka's if something else did.
             Err(Error::NotTracked(_)) => {
                 self.render(path, Channel::Main)?;
-                return Ok(if self.root.join(path).exists() {
+                return Ok(if self.on_disk(path)? {
                     HashCheck::External
                 } else {
                     HashCheck::Missing
@@ -526,9 +552,14 @@ impl Store {
             }
             Err(e) => return Err(e),
         };
-        let bytes = match std::fs::read(self.root.join(path)) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashCheck::Missing),
+        // A symlink or folder in the file's place, or a symlink on the
+        // way to it, is not teeka's.
+        let bytes = match self.files.read(path) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Ok(HashCheck::Missing),
+            Err(e) if handle::symlink_in(&e).is_some() || handle::not_a_file_in(&e).is_some() => {
+                return Ok(HashCheck::External);
+            }
             Err(e) => return Err(e.into()),
         };
         if file_hash(&bytes) != expected {
@@ -542,31 +573,35 @@ impl Store {
         })
     }
 
+    /// Whether anything is at `path`: a symlink there or on the way counts.
+    fn on_disk(&self, path: &str) -> Result<bool> {
+        match self.files.metadata(path) {
+            Ok(found) => Ok(found.is_some()),
+            Err(e) if handle::symlink_in(&e).is_some() => Ok(true),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Record that `path` on disk now holds the approved text, after the
     /// CLI wrote it. Fails with [`Error::NotBaked`] if it does not.
     pub fn baked(&mut self, path: &str) -> Result<()> {
         check_path(path)?;
         let approved = self.render(path, Channel::Main)?.text();
-        let bytes = std::fs::read(self.root.join(path))?;
+        let bytes = self
+            .files
+            .read(path)?
+            .ok_or_else(|| Error::NotBaked(path.into()))?;
         if bytes != approved.as_bytes() {
             return Err(Error::NotBaked(path.into()));
         }
         self.write_sidecar(path, &bytes)
     }
 
-    fn sidecar_path(&self, path: &str) -> PathBuf {
-        self.root.join(STORE_DIR).join("sidecars").join(path)
-    }
-
     /// The file hash in `path`'s sidecar: front matter with one `hash` key.
     /// Refs and the pointer index will join it later.
     fn read_sidecar(&self, path: &str) -> Result<String> {
-        let text = match std::fs::read_to_string(self.sidecar_path(path)) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(Error::NotTracked(path.into()));
-            }
-            Err(e) => return Err(e.into()),
+        let Some(text) = self.files.read_to_string(&sidecar_rel(path))? else {
+            return Err(Error::NotTracked(path.into()));
         };
         text.strip_prefix("---\n")
             .and_then(|t| t.split("\n---").next())
@@ -575,24 +610,19 @@ impl Store {
             .ok_or_else(|| Error::BadSidecar(path.into()))
     }
 
-    /// Refuse a sidecar path that runs through a symlink.
+    /// Refuse a sidecar path that runs through a symlink, before anything
+    /// is recorded; the write itself never follows one either.
     fn check_sidecar_path(&self, path: &str) -> Result<()> {
-        let mut at = self.root.join(STORE_DIR).join("sidecars");
-        for part in path.split('/') {
-            at.push(part);
-            not_a_symlink(&at)?;
+        let rel = sidecar_rel(path);
+        match self.files.metadata(&rel)? {
+            Some(m) if m.file_type().is_symlink() => Err(Error::Symlink(self.root.join(rel))),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     fn write_sidecar(&self, path: &str, bytes: &[u8]) -> Result<()> {
-        self.check_sidecar_path(path)?;
-        let file = self.sidecar_path(path);
-        if let Some(dir) = file.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
         let text = format!("---\nhash: {}\n---\n", file_hash(bytes));
-        write_durably(&file, text.as_bytes())
+        Ok(self.files.write(&sidecar_rel(path), text.as_bytes())?)
     }
 
     /// Open a proposal forked from `main`. Every patch staged on it carries
@@ -601,8 +631,6 @@ impl Store {
         if intent.trim().is_empty() {
             return Err(Error::NoIntent);
         }
-        let dir = self.proposals_dir();
-        std::fs::create_dir_all(&dir)?;
         let id = self.next_proposal_id()?;
         let proposal = Proposal {
             id,
@@ -985,7 +1013,7 @@ impl Store {
         drop(main);
         self.drop_proposal_channel(&txn, p)?;
         self.append_log(&proposal.patches)?;
-        std::fs::remove_file(self.proposal_path(p))?;
+        self.files.remove_file(&proposal_rel(p))?;
         txn.commit().map_err(pijul)?;
         Ok(proposal.patches)
     }
@@ -998,7 +1026,7 @@ impl Store {
         self.drop_proposal_channel(&txn, p)?;
         // Closing the proposal file is the denial; a channel left behind
         // by a crash is dropped on the next open.
-        std::fs::remove_file(self.proposal_path(p))?;
+        self.files.remove_file(&proposal_rel(p))?;
         self.untrack_orphans(&txn, &[p])?;
         txn.commit().map_err(pijul)?;
         Ok(())
@@ -1120,12 +1148,8 @@ impl Store {
 
     /// The open proposal `p`.
     pub fn proposal(&self, p: ProposalId) -> Result<Proposal> {
-        let text = match std::fs::read_to_string(self.proposal_path(p)) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(Error::NoProposal(p));
-            }
-            Err(e) => return Err(e.into()),
+        let Some(text) = self.files.read_to_string(&proposal_rel(p))? else {
+            return Err(Error::NoProposal(p));
         };
         Proposal::from_text(p, &text).ok_or(Error::BadProposal(p))
     }
@@ -1133,14 +1157,7 @@ impl Store {
     /// The open proposals, oldest first.
     pub fn proposals(&self) -> Result<Vec<ProposalId>> {
         let mut ids = Vec::new();
-        let entries = match std::fs::read_dir(self.proposals_dir()) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ids),
-            Err(e) => return Err(e.into()),
-        };
-        for entry in entries {
-            let name = entry?.file_name();
-            let name = name.to_string_lossy();
+        for name in self.files.names(PROPOSALS)? {
             if let Some(id) = name.strip_suffix(".md").and_then(|n| n.parse().ok()) {
                 ids.push(id);
             }
@@ -1149,31 +1166,22 @@ impl Store {
         Ok(ids)
     }
 
-    fn proposals_dir(&self) -> PathBuf {
-        self.root.join(STORE_DIR).join("proposals")
-    }
-
-    fn proposal_path(&self, p: ProposalId) -> PathBuf {
-        self.proposals_dir().join(format!("{p}.md"))
-    }
-
     fn write_proposal(&self, proposal: &Proposal) -> Result<()> {
-        write_durably(
-            &self.proposal_path(proposal.id),
-            proposal.to_text().as_bytes(),
-        )
+        Ok(self
+            .files
+            .write(&proposal_rel(proposal.id), proposal.to_text().as_bytes())?)
     }
 
     /// The next unused proposal number, from a counter kept beside the
     /// proposals so that numbers of closed proposals are never reused.
     fn next_proposal_id(&self) -> Result<ProposalId> {
-        let counter = self.proposals_dir().join("next");
-        let next = match std::fs::read_to_string(&counter) {
-            Ok(n) => n.trim().parse().map_err(|_| Error::BadCounter(n))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 1,
-            Err(e) => return Err(e.into()),
+        let counter = format!("{PROPOSALS}/next");
+        let next = match self.files.read_to_string(&counter)? {
+            Some(n) => n.trim().parse().map_err(|_| Error::BadCounter(n))?,
+            None => 1,
         };
-        write_durably(&counter, format!("{}\n", next + 1).as_bytes())?;
+        self.files
+            .write(&counter, format!("{}\n", next + 1).as_bytes())?;
         Ok(ProposalId(next))
     }
 
@@ -1182,20 +1190,14 @@ impl Store {
     /// rebuilt from. A last line without its newline is an append that was
     /// cut short, and is not part of the log.
     pub fn log(&self) -> Result<Vec<Hash>> {
-        let text = match std::fs::read_to_string(self.log_path()) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e.into()),
+        let Some(text) = self.files.read_to_string(LOG)? else {
+            return Ok(Vec::new());
         };
         let complete = &text[..text.rfind('\n').map_or(0, |i| i + 1)];
         complete
             .lines()
             .map(|l| Hash::from_base32(l.as_bytes()).ok_or_else(|| Error::BadLog(l.into())))
             .collect()
-    }
-
-    fn log_path(&self) -> PathBuf {
-        self.root.join(STORE_DIR).join("log")
     }
 
     /// Append patches being applied to `main`, before the transaction that
@@ -1213,7 +1215,7 @@ impl Store {
             .chain(hashes)
             .map(|h| h.to_base32() + "\n")
             .collect();
-        write_durably(&self.log_path(), lines.as_bytes())
+        Ok(self.files.write(LOG, lines.as_bytes())?)
     }
 
     /// Every live line of `path` on `at`, in order, with its permanent ID.
@@ -1382,18 +1384,11 @@ impl Store {
         Ok(())
     }
 
-    fn cache_path(&self, path: &str) -> PathBuf {
-        self.root
-            .join(STORE_DIR)
-            .join("cache")
-            .join(format!("{path}.ids"))
-    }
-
     /// The cached history of `path` and how many log entries it covers, if
     /// the cache exists, is in this format and its last entry matches
     /// `log`. Anything else is treated as no cache.
     fn read_cache(&self, path: &str, log: &[Hash]) -> Option<(usize, History)> {
-        let text = std::fs::read_to_string(self.cache_path(path)).ok()?;
+        let text = self.files.read_to_string(&cache_rel(path)).ok()??;
         let mut lines = text.lines();
         let mut header = lines.next()?.strip_prefix(CACHE_HEADER)?.split(' ');
         let n: usize = header.next()?.parse().ok()?;
@@ -1422,13 +1417,10 @@ impl Store {
         Some((n, history))
     }
 
-    /// Write the history `path` has after the patches in `log`. A cache,
-    /// so it is written to a temporary file and renamed into place.
+    /// Write the history `path` has after the patches in `log`: a cache,
+    /// written durably like the store's other files so a crash never
+    /// leaves a half one to misread.
     fn write_cache(&self, path: &str, log: &[Hash], history: &History) -> Result<()> {
-        let file = self.cache_path(path);
-        if let Some(dir) = file.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
         let last = log.last().map_or("-".into(), |h| h.to_base32());
         let mut ids: Vec<_> = history.known.iter().collect();
         ids.sort_by(|a, b| (&a.change, a.offset).cmp(&(&b.change, b.offset)));
@@ -1439,10 +1431,7 @@ impl Store {
         for (old, new) in &history.moves {
             text += &format!("move {old} {new}\n");
         }
-        let tmp = file.with_extension("ids.tmp");
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(tmp, file)?;
-        Ok(())
+        Ok(self.files.write(&cache_rel(path), text.as_bytes())?)
     }
 
     fn txn(&self) -> Result<ArcTxn<Txn>> {
@@ -1825,36 +1814,21 @@ fn check_new_parents(alive: &[String], theirs: &[String], path: &str) -> Result<
     Ok(())
 }
 
-/// Replace `path` with `bytes` so that a crash or power loss leaves either
-/// the old file or the new one: write a temporary file beside it, flush it
-/// to disk, rename it into place, then (on Unix) flush the directory entry. Names
-/// starting with `.teeka` are never document paths, so the temporary name
-/// cannot clash with one.
-fn write_durably(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write;
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy())
-        .unwrap_or_default();
-    // A name too long to take the prefix (most file systems allow 255
-    // bytes) is replaced by its hash.
-    let tmp = if name.len() + ".teeka-tmp.".len() > 255 {
-        let hash = blake3::hash(name.as_bytes()).to_hex();
-        path.with_file_name(format!(".teeka-tmp.{}", &hash.as_str()[..32]))
-    } else {
-        path.with_file_name(format!(".teeka-tmp.{name}"))
-    };
-    let mut file = std::fs::File::create(&tmp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    std::fs::rename(&tmp, path)?;
-    // Only Unix opens a directory as a file to flush it; Windows refuses
-    // to, so there the rename is left to the file system to flush.
-    #[cfg(unix)]
-    if let Some(dir) = path.parent() {
-        std::fs::File::open(dir)?.sync_all()?;
-    }
-    Ok(())
+/// Where the store keeps open proposals, under the workspace.
+const PROPOSALS: &str = ".teeka/proposals";
+/// The approved patches, in order.
+const LOG: &str = ".teeka/log";
+
+fn proposal_rel(p: ProposalId) -> String {
+    format!("{PROPOSALS}/{p}.md")
+}
+
+fn sidecar_rel(path: &str) -> String {
+    format!(".teeka/sidecars/{path}")
+}
+
+fn cache_rel(path: &str) -> String {
+    format!(".teeka/cache/{path}.ids")
 }
 
 /// Refuse `path` if it is a symlink; a missing path is fine.
