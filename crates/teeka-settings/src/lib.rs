@@ -3,8 +3,8 @@
 //! A setting is one of the typed [`KEYS`]. Its value comes from, lowest
 //! first: the key's default, a value tuned from logged cases, a user
 //! override, and a flag on one command run. Tuned values and overrides are
-//! kept in an append-only change log in the workspace, where every line
-//! says who changed what and why.
+//! kept in a change log in the workspace that only ever gains lines,
+//! where every line says who changed what and why.
 //!
 //! This crate does no I/O: callers read the log's text and append the
 //! lines it returns, through whatever file access they trust.

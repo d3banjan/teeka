@@ -66,12 +66,16 @@ Three library crates and the `teeka` CLI exist so far.
 
 - Settings shared by the CLI and a later GUI or webapp: a fixed list of
   typed keys (`KEYS`), each with a default and a range.
-- An append-only change log, `.teeka/settings.jsonl`: one JSON line per
-  change saying when, which layer (`tuned` or `user`), the new and
-  previous value, who, why, and optionally the evidence. It is both the
-  store and the audit trail.
+- A change log, `.teeka/settings.jsonl`: one JSON line per change saying
+  when, which layer (`tuned` or `user`), the new and previous value, who,
+  why, and optionally the evidence. It is both the store and the audit
+  trail. Lines are only ever added, never edited or removed, but the file
+  is replaced whole on each change so a crash leaves the old log or the
+  new one. Lines for a key or layer this build doesn't know are kept and
+  skipped with a note.
 - `resolve` gives the effective value: default, then tuned, then user
-  override, then a flag on one run (never stored).
+  override, then a flag on one run (never stored). A stored value
+  outside the key's range today is skipped with a note.
 
 `crates/teeka-cli` (GPL-3.0-or-later, the `teeka` binary):
 
@@ -85,7 +89,11 @@ Three library crates and the `teeka` CLI exist so far.
   approved.
 - `teeka settings show|get|history` read the settings;
   `teeka settings set KEY VALUE -m WHY` and `unset KEY -m WHY` record a
-  user override, refusing a change without a reason.
+  user override, refusing a change without a reason (`-m` may stand
+  anywhere). A change holds `.teeka/settings.lock` while it reads and
+  rewrites the log; a lock left by a killed run is named, to remove by
+  hand. `teeka tune`, which records the tuned layer, is not built yet
+  (#13).
 - `teeka reanchor` re-anchors quote selectors for the benchmark.
 
 ### How quote re-anchoring works
