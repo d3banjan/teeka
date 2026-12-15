@@ -1095,6 +1095,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "teeka-settings"
+version = "0.1.0"
+
+[[package]]
 name = "teeka-store"
 version = "0.1.0"
 dependencies = [

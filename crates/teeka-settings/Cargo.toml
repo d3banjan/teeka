@@ -1,0 +1,10 @@
+[package]
+name = "teeka-settings"
+description = "Teeka's settings: typed keys, an append-only change log, and precedence"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
