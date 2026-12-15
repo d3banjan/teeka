@@ -305,3 +305,65 @@ fn a_change_without_a_reason_says_so_and_m_goes_anywhere() {
     assert!(history.contains("- -> 0.45"), "{history}");
     assert!(history.contains("0.45 -> 0.5"), "{history}");
 }
+
+#[test]
+fn history_escapes_every_control_character() {
+    let ws = tempfile::tempdir().unwrap();
+    // An escape sequence that would recolour or clear the terminal, a
+    // bell, a backspace and DEL.
+    stdout(&teeka(
+        ws.path(),
+        &[
+            "settings",
+            "set",
+            CUTOFF,
+            "0.5",
+            "-m",
+            "a\u{1b}[2Jb\u{7}c\u{8}d\u{7f}e\u{85}f",
+        ],
+    ));
+    let history = stdout(&teeka(ws.path(), &["settings", "history", CUTOFF]));
+    let line = history.lines().next().unwrap();
+    assert!(
+        !line.chars().any(|c| c.is_control() && c != '\t'),
+        "{line:?}"
+    );
+    assert!(
+        line.ends_with("a\\u{1b}[2Jb\\u{7}c\\u{8}d\\u{7f}e\\u{85}f"),
+        "{line:?}"
+    );
+}
+
+#[test]
+fn a_skipped_line_s_name_is_escaped_too() {
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::create_dir(ws.path().join(".teeka")).unwrap();
+    std::fs::write(
+        ws.path().join(".teeka/settings.jsonl"),
+        r#"{"at":"t","key":"x\u001b[2J","layer":"user","value":0.5,"was":null,"by":"me","why":"ok"}
+"#,
+    )
+    .unwrap();
+    let o = teeka(ws.path(), &["settings", "get", CUTOFF]);
+    assert_eq!(stdout(&o), "0.34\n");
+    let err = String::from_utf8(o.stderr).unwrap();
+    assert!(err.contains("x\\u{1b}[2J"), "{err:?}");
+    assert!(!err.contains('\u{1b}'), "{err:?}");
+}
+
+#[test]
+fn history_escapes_the_time_and_bidi_overrides_too() {
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::create_dir(ws.path().join(".teeka")).unwrap();
+    std::fs::write(
+        ws.path().join(".teeka/settings.jsonl"),
+        r#"{"at":"\u001b[2Jx\ty","key":"dedupe.similarity_cutoff","layer":"user","value":0.5,"was":null,"by":"me","why":"a\u202eb\u2028c"}
+"#,
+    )
+    .unwrap();
+    let history = stdout(&teeka(ws.path(), &["settings", "history", CUTOFF]));
+    assert_eq!(
+        history,
+        "\\u{1b}[2Jx\\ty\tuser\t- -> 0.5\tme\ta\\u{202e}b\\u{2028}c\n"
+    );
+}

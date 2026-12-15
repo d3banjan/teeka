@@ -225,6 +225,31 @@ fn with_reason<'a, const N: usize>(
     Ok((rest, why))
 }
 
+/// `s` on one line, safe to print: tabs and line breaks are written as
+/// `\t`, `\n` and `\r`, and terminal escapes, other control characters,
+/// line separators and bidi overrides as `\u{..}`, so text from the
+/// settings log can't act on the terminal or reorder what it shows.
+fn one_line(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            // Cc controls, line and paragraph separators, and the bidi
+            // overrides and isolates that reorder what follows them.
+            c if c.is_control()
+                || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') =>
+            {
+                out.extend(c.escape_default())
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// `teeka settings ...`, in the current directory as the workspace.
 fn settings(args: &[&str]) -> Result<(), String> {
     use teeka_cli::settings::{read, record};
@@ -233,7 +258,7 @@ fn settings(args: &[&str]) -> Result<(), String> {
     // Lines a newer teeka wrote, or for a key since removed, are kept in
     // the file but not used; say so once per run.
     for note in read(workspace)?.skipped() {
-        eprintln!("teeka: {note}");
+        eprintln!("teeka: {}", one_line(note));
     }
     let user = |key, value, why| Change {
         key,
@@ -244,13 +269,6 @@ fn settings(args: &[&str]) -> Result<(), String> {
         evidence: None,
     };
     let fmt = |v: Option<f64>| v.map_or("-".to_string(), |v| v.to_string());
-    // Keeps a reason with tabs or line breaks on its own line.
-    let one_line = |s: &str| {
-        s.replace('\\', "\\\\")
-            .replace('\t', "\\t")
-            .replace('\n', "\\n")
-            .replace('\r', "\\r")
-    };
     match args {
         ["show", rest @ ..] if rest.len() <= 1 => {
             let log = read(workspace)?;
@@ -313,7 +331,7 @@ fn settings(args: &[&str]) -> Result<(), String> {
                 };
                 println!(
                     "{}\t{layer}\t{} -> {}\t{}\t{}{}",
-                    e.at,
+                    one_line(&e.at),
                     fmt(e.was),
                     fmt(e.value),
                     one_line(&e.by),
