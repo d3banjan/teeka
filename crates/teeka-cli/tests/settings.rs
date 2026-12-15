@@ -96,7 +96,8 @@ fn refused_changes_fail_and_leave_the_log_alone() {
         let o = teeka(ws.path(), args);
         assert!(!o.status.success(), "{args:?}");
     }
-    assert!(!ws.path().join(".teeka/settings.jsonl").exists());
+    // Not even the folder the log would go in.
+    assert!(!ws.path().join(".teeka").exists());
 }
 
 #[cfg(unix)]

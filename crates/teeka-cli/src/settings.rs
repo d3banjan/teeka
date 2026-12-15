@@ -66,6 +66,10 @@ impl Drop for Lock<'_> {
 /// either the old log or the new one.
 pub fn record(workspace: &Path, change: Change) -> Result<(), String> {
     let path = workspace.join(LOG_PATH);
+    // A change the log as it stands refuses fails here, before the
+    // workspace's .teeka folder or the lock is created. It is checked
+    // again under the lock, against the log as it is then.
+    read(workspace)?.record(change.clone(), "")?;
     let root = Root::create(workspace).map_err(|e| format!("{}: {e}", workspace.display()))?;
     let _lock = Lock::take(&root, workspace)?;
     let mut text = root
