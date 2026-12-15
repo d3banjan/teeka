@@ -2,8 +2,9 @@
 //! needs besides its own. Approved files are written here, read-only; the
 //! store never writes them.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 pub use teeka_store::HashCheck as FileState;
+use teeka_store::handle::Root;
 use teeka_store::{Channel, ProposalId, Store};
 
 /// What `teeka status` shows.
@@ -48,6 +49,9 @@ pub fn status(workspace: &Path) -> Result<Status, String> {
 /// approve runs is left as it is, and the error says so.
 pub fn approve(workspace: &Path, p: ProposalId) -> Result<Vec<String>, String> {
     let mut store = Store::open(workspace).map_err(|e| e.to_string())?;
+    // The folder the store opened, not the path again: what is checked
+    // and what is written are in one folder.
+    let files = store.files().try_clone().map_err(|e| e.to_string())?;
     let paths = store.changed_paths(p).map_err(|e| e.to_string())?;
     let tracked = store.tracked().map_err(|e| e.to_string())?;
     // Every problem at once, so one run names all there is to fix.
@@ -56,12 +60,13 @@ pub fn approve(workspace: &Path, p: ProposalId) -> Result<Vec<String>, String> {
     // replaced.
     let mut checked = std::collections::HashMap::new();
     for path in &paths {
-        crate::import::no_symlinks(workspace, Path::new(path))?;
-        checked.insert(
-            path,
-            bytes(&workspace.join(path)).map_err(|e| format!("{path}: {e}"))?,
-        );
-        let on_disk = workspace.join(path).exists();
+        // Read without following a symlink, here or on the way.
+        let now = files.read(path).map_err(|e| format!("{path}: {e}"))?;
+        let on_disk = files
+            .metadata(path)
+            .map_err(|e| format!("{path}: {e}"))?
+            .is_some();
+        checked.insert(path, now);
         let ok = if tracked.contains(path) {
             matches!(
                 store.check(path).map_err(|e| format!("{path}: {e}"))?,
@@ -75,9 +80,9 @@ pub fn approve(workspace: &Path, p: ProposalId) -> Result<Vec<String>, String> {
                 "{path} on disk is not what teeka wrote; approving would overwrite it"
             ));
         }
-        let tmp = temp_path(&workspace.join(path));
-        if std::fs::symlink_metadata(&tmp).is_ok() {
-            problems.push(in_the_way(&tmp));
+        let tmp = temp_path(path);
+        if files.metadata(&tmp).map_err(|e| e.to_string())?.is_some() {
+            problems.push(in_the_way(workspace, &tmp));
         }
     }
     if !problems.is_empty() {
@@ -85,16 +90,16 @@ pub fn approve(workspace: &Path, p: ProposalId) -> Result<Vec<String>, String> {
     }
     // Write every file next to its place first, so a failed write leaves
     // the proposal open and nothing approved.
-    let mut staged: Vec<(&String, PathBuf, String)> = Vec::new();
+    let mut staged: Vec<(&String, String, String)> = Vec::new();
     for path in &paths {
         let text = store
             .render(path, Channel::Proposal(p))
             .map_err(|e| format!("{path}: {e}"))?
             .text();
-        let tmp = temp_path(&workspace.join(path));
-        if let Err(e) = create_read_only(&tmp, text.as_bytes()) {
+        let tmp = temp_path(path);
+        if let Err(e) = create_read_only(&files, workspace, &tmp, text.as_bytes()) {
             for (_, tmp, _) in &staged {
-                remove_temp(tmp);
+                remove_temp(&files, tmp);
             }
             return Err(format!("{path}: {e}"));
         }
@@ -102,7 +107,7 @@ pub fn approve(workspace: &Path, p: ProposalId) -> Result<Vec<String>, String> {
     }
     if let Err(e) = store.approve(p) {
         for (_, tmp, _) in &staged {
-            remove_temp(tmp);
+            remove_temp(&files, tmp);
         }
         return Err(e.to_string());
     }
@@ -116,12 +121,14 @@ pub fn approve(workspace: &Path, p: ProposalId) -> Result<Vec<String>, String> {
                 return Err(format!("{path}: approved text differs from the proposal's"));
             }
             // Changed since it was checked: keep that edit, not ours.
-            if bytes(&workspace.join(path)).ok().as_ref() != Some(&checked[path]) {
+            if files.read(path).ok().as_ref() != Some(&checked[path]) {
                 return Err(format!(
                     "{path} changed outside teeka during approve; left as it is"
                 ));
             }
-            move_into_place(tmp, &workspace.join(path)).map_err(|e| format!("{path}: {e}"))?;
+            files
+                .rename(tmp, path)
+                .map_err(|e| format!("{path}: {e}"))?;
             store.baked(path).map_err(|e| format!("{path}: {e}"))?;
         }
         Ok(())
@@ -129,7 +136,7 @@ pub fn approve(workspace: &Path, p: ProposalId) -> Result<Vec<String>, String> {
     if let Err(e) = finish() {
         // Temp files left behind would block the next approve.
         for (_, tmp, _) in &staged {
-            remove_temp(tmp);
+            remove_temp(&files, tmp);
         }
         return Err(format!(
             "{e}; {p} is approved: run `teeka write` to write the rest"
@@ -153,12 +160,15 @@ pub fn deny(workspace: &Path, p: ProposalId) -> Result<(), String> {
 /// file that cannot be written is reported after the rest are written.
 pub fn write(workspace: &Path) -> Result<Vec<String>, String> {
     let mut store = Store::open(workspace).map_err(|e| e.to_string())?;
+    // The folder the store opened, not the path again: what is checked
+    // and what is written are in one folder.
+    let files = store.files().try_clone().map_err(|e| e.to_string())?;
     let mut written = Vec::new();
     // A file that cannot be written does not stop the rest: every failure
     // is reported at the end.
     let mut failed = Vec::new();
     for path in store.tracked().map_err(|e| e.to_string())? {
-        match write_one(&mut store, workspace, &path) {
+        match write_one(&mut store, &files, workspace, &path) {
             Ok(true) => written.push(path),
             Ok(false) => {}
             Err(e) => failed.push(format!("{path}: {e}")),
@@ -177,33 +187,36 @@ pub fn write(workspace: &Path) -> Result<Vec<String>, String> {
 
 /// Write `path` if it needs it; `false` if it is clean or changed outside
 /// teeka.
-fn write_one(store: &mut Store, workspace: &Path, path: &str) -> Result<bool, String> {
+fn write_one(
+    store: &mut Store,
+    files: &Root,
+    workspace: &Path,
+    path: &str,
+) -> Result<bool, String> {
     let state = store.check(path).map_err(|e| e.to_string())?;
     if state == FileState::Clean {
         return Ok(false);
     }
-    crate::import::no_symlinks(workspace, Path::new(path))?;
     let text = store
         .render(path, Channel::Main)
         .map_err(|e| e.to_string())?
         .text();
-    let file = workspace.join(path);
-    let before = bytes(&file).map_err(|e| e.to_string())?;
+    let before = files.read(path).map_err(|e| e.to_string())?;
     // A changed file is left alone, unless it is the approved text: an
     // approve that stopped after moving it into place, before recording
     // its hash.
     if state == FileState::External && before.as_deref() != Some(text.as_bytes()) {
         return Ok(false);
     }
-    let tmp = temp_path(&file);
-    create_read_only(&tmp, text.as_bytes()).map_err(|e| e.to_string())?;
+    let tmp = temp_path(path);
+    create_read_only(files, workspace, &tmp, text.as_bytes())?;
     // Saved since it was checked: keep that save, not ours.
-    if bytes(&file).ok().as_ref() != Some(&before) {
-        remove_temp(&tmp);
+    if files.read(path).ok().as_ref() != Some(&before) {
+        remove_temp(files, &tmp);
         return Err("changed outside teeka during write; left as it is".into());
     }
-    if let Err(e) = move_into_place(&tmp, &file) {
-        remove_temp(&tmp);
+    if let Err(e) = files.rename(&tmp, path) {
+        remove_temp(files, &tmp);
         return Err(e.to_string());
     }
     store.baked(path).map_err(|e| e.to_string())?;
@@ -213,103 +226,43 @@ fn write_one(store: &mut Store, workspace: &Path, path: &str) -> Result<bool, St
 /// Where a file is written before it is moved into place: beside it, under
 /// a `.teeka` name, which is never a document's. A name too long to take
 /// the prefix (most file systems allow 255 bytes) is replaced by its hash.
-fn temp_path(file: &Path) -> std::path::PathBuf {
-    let base = file.file_name().unwrap_or_default();
-    let mut name = std::ffi::OsString::from(".teeka-new.");
-    if base.len() + name.len() > 255 {
-        let hash = blake3::hash(base.as_encoded_bytes()).to_hex();
-        name.push(&hash.as_str()[..32]);
+fn temp_path(path: &str) -> String {
+    let (dir, base) = match path.rsplit_once('/') {
+        Some((dir, base)) => (format!("{dir}/"), base),
+        None => (String::new(), path),
+    };
+    let prefix = ".teeka-new.";
+    if base.len() + prefix.len() > 255 {
+        let hash = blake3::hash(base.as_bytes()).to_hex();
+        format!("{dir}{prefix}{}", &hash.as_str()[..32])
     } else {
-        name.push(base);
+        format!("{dir}{prefix}{base}")
     }
-    file.with_file_name(name)
 }
 
-fn in_the_way(file: &Path) -> String {
+fn in_the_way(workspace: &Path, tmp: &str) -> String {
     format!(
         "{} is in the way (perhaps left by an interrupted teeka run); \
          remove it and run again",
-        file.display()
+        workspace.join(tmp).display()
     )
 }
 
-/// Create `file` with `bytes` and leave it read-only, so edits go
-/// through teeka. Refuses if anything is already at `file`, a symlink
-/// included, and names it: it may be left by a killed run, but teeka does
-/// not delete what it did not create. Removes what it created if a later
-/// step fails.
-fn create_read_only(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let mut out = match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(file)
-    {
-        Ok(out) => out,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            return Err(std::io::Error::new(e.kind(), in_the_way(file)));
+/// Create `tmp` with `bytes`, synced and read-only, so edits go through
+/// teeka. Refuses if anything is already there, a symlink included, and
+/// names it: it may be left by a killed run, but teeka does not delete what
+/// it did not create.
+fn create_read_only(files: &Root, workspace: &Path, tmp: &str, bytes: &[u8]) -> Result<(), String> {
+    files.create_new(tmp, bytes, true).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            in_the_way(workspace, tmp)
+        } else {
+            format!("{}: {e}", workspace.join(tmp).display())
         }
-        Err(e) => return Err(e),
-    };
-    // Synced, so a crash after the store records it cannot leave an
-    // empty or partial file in its place.
-    let done = out.write_all(bytes).and_then(|()| {
-        let mut perms = out.metadata()?.permissions();
-        perms.set_readonly(true);
-        out.set_permissions(perms)?;
-        out.sync_all()
-    });
-    if done.is_err() {
-        remove_temp(file);
-    }
-    done
-}
-
-/// Let `file`, which teeka wrote read-only, be replaced or removed.
-/// Windows refuses both for a read-only file; Unix asks only for a
-/// writable directory, so there this does nothing.
-fn replaceable(file: &Path) -> std::io::Result<()> {
-    #[cfg(windows)]
-    #[allow(clippy::permissions_set_readonly_false)] // Unix's concern only
-    {
-        let mut perms = std::fs::symlink_metadata(file)?.permissions();
-        perms.set_readonly(false);
-        std::fs::set_permissions(file, perms)?;
-    }
-    #[cfg(not(windows))]
-    let _ = file;
-    Ok(())
+    })
 }
 
 /// Remove a temp file teeka wrote, read-only, ignoring any failure.
-fn remove_temp(file: &Path) {
-    let _ = replaceable(file);
-    let _ = std::fs::remove_file(file);
-}
-
-/// Rename a synced temp file over `file`, then sync the directory so the
-/// rename itself survives a crash before the store records the file.
-fn move_into_place(tmp: &Path, file: &Path) -> std::io::Result<()> {
-    if std::fs::symlink_metadata(file).is_ok() {
-        replaceable(file)?;
-    }
-    std::fs::rename(tmp, file)?;
-    #[cfg(unix)]
-    if let Some(dir) = file.parent() {
-        std::fs::File::open(dir)?.sync_all()?;
-    }
-    Ok(())
-}
-
-/// A file's bytes, or `None` if there is no file: a file that exists but
-/// cannot be read is an error, never taken for a missing one.
-fn bytes(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
-    match std::fs::read(path) {
-        Ok(b) => Ok(Some(b)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    }
+fn remove_temp(files: &Root, tmp: &str) {
+    let _ = files.remove_file(tmp);
 }
