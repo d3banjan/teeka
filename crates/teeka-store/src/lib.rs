@@ -1825,7 +1825,7 @@ fn check_new_parents(alive: &[String], theirs: &[String], path: &str) -> Result<
 
 /// Replace `path` with `bytes` so that a crash or power loss leaves either
 /// the old file or the new one: write a temporary file beside it, flush it
-/// to disk, rename it into place, then flush the directory entry. Names
+/// to disk, rename it into place, then (on Unix) flush the directory entry. Names
 /// starting with `.teeka` are never document paths, so the temporary name
 /// cannot clash with one.
 fn write_durably(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -1846,6 +1846,9 @@ fn write_durably(path: &Path, bytes: &[u8]) -> Result<()> {
     file.write_all(bytes)?;
     file.sync_all()?;
     std::fs::rename(&tmp, path)?;
+    // Only Unix opens a directory as a file to flush it; Windows refuses
+    // to, so there the rename is left to the file system to flush.
+    #[cfg(unix)]
     if let Some(dir) = path.parent() {
         std::fs::File::open(dir)?.sync_all()?;
     }
