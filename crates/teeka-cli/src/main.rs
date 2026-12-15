@@ -92,6 +92,7 @@ const USAGE: &str = "usage:
   teeka reanchor < cases.jsonl > answers.jsonl
   teeka import plan SOURCE --into DIR
   teeka import apply ID
+  teeka propose -m INTENT DIR
   teeka approve PROPOSAL
   teeka deny PROPOSAL
   teeka write
@@ -150,6 +151,23 @@ fn import(args: &[&str]) -> Result<(), String> {
         }
         _ => return Err(USAGE.into()),
     }
+    Ok(())
+}
+
+/// `teeka propose -m INTENT DIR`, in the current directory as the
+/// workspace. `-m` may come before or after DIR.
+fn propose(intent: &str, from: &str) -> Result<(), String> {
+    let done = teeka_cli::propose::propose(Path::new("."), intent, Path::new(from))?;
+    println!(
+        "opened {} \"{intent}\": {} new, {} changed",
+        done.proposal,
+        done.added.len(),
+        done.changed.len()
+    );
+    println!(
+        "next: teeka approve {} or teeka deny {}",
+        done.proposal, done.proposal
+    );
     Ok(())
 }
 
@@ -351,6 +369,7 @@ fn main() -> ExitCode {
     let result = match args.as_slice() {
         ["reanchor"] => run(),
         ["import", rest @ ..] => import(rest),
+        ["propose", "-m", intent, from] | ["propose", from, "-m", intent] => propose(intent, from),
         ["approve", p] => approve(p),
         ["deny", p] => deny(p),
         ["write"] => write(),
