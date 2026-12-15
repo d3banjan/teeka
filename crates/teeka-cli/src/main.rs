@@ -1,7 +1,7 @@
 //! `teeka reanchor`: re-anchor a stream of cases, one JSON object per line.
 //! `teeka import`: see [`teeka_cli::import`]; `teeka approve`,
 //! `teeka deny`, `teeka write` and `teeka status`: see
-//! [`teeka_cli::workspace`].
+//! [`teeka_cli::workspace`]; `teeka settings`: see [`teeka_cli::settings`].
 //!
 //! Input line (field names follow teeka-bench's `spans.jsonl`):
 //!
@@ -95,7 +95,13 @@ const USAGE: &str = "usage:
   teeka approve PROPOSAL
   teeka deny PROPOSAL
   teeka write
-  teeka status";
+  teeka status
+  teeka settings show [KEY]
+  teeka settings get KEY
+  teeka settings set KEY VALUE -m WHY
+  teeka settings unset KEY -m WHY
+  teeka settings history KEY
+  teeka tune (not implemented yet)";
 
 /// `teeka import ...`, run in the current directory as the workspace.
 fn import(args: &[&str]) -> Result<(), String> {
@@ -197,6 +203,106 @@ fn status() -> Result<(), String> {
     Ok(())
 }
 
+/// `teeka settings ...`, in the current directory as the workspace.
+fn settings(args: &[&str]) -> Result<(), String> {
+    use teeka_cli::settings::{now, read, record};
+    use teeka_settings::{Change, KEYS, Layer, Source, resolve};
+    let workspace = Path::new(".");
+    let at = now();
+    let user = |key, value, why| Change {
+        key,
+        layer: Layer::User,
+        value,
+        by: "teeka settings",
+        why,
+        evidence: None,
+        at: &at,
+    };
+    let fmt = |v: Option<f64>| v.map_or("-".to_string(), |v| v.to_string());
+    // Keeps a reason with tabs or line breaks on its own line.
+    let one_line = |s: &str| {
+        s.replace('\\', "\\\\")
+            .replace('\t', "\\t")
+            .replace('\n', "\\n")
+            .replace('\r', "\\r")
+    };
+    match args {
+        ["show", rest @ ..] if rest.len() <= 1 => {
+            let log = read(workspace)?;
+            let names: Vec<&str> = match rest {
+                [name] => vec![name],
+                _ => KEYS.iter().map(|k| k.name).collect(),
+            };
+            for name in names {
+                let r = resolve(&log, name, None)?;
+                let source = match r.source {
+                    Source::Default => "default",
+                    Source::Tuned => "tuned",
+                    Source::User => "user",
+                    Source::Flag => "flag",
+                };
+                let mut under = Vec::new();
+                if r.source == Source::User {
+                    under.extend(r.tuned.map(|t| format!("tuned {t}")));
+                }
+                if r.source != Source::Default {
+                    under.push(format!("default {}", r.key.default));
+                }
+                let under: String = under.iter().map(|u| format!("; {u}")).collect();
+                println!("{name} = {} ({source}{under})", r.value);
+                println!("  {}", r.key.help);
+            }
+        }
+        ["get", name] => println!("{}", resolve(&read(workspace)?, name, None)?.value),
+        ["set", name, value, "-m", why] => {
+            let value: f64 = value
+                .parse()
+                .map_err(|_| format!("{name}: not a number: {value}"))?;
+            let at = now();
+            record(
+                workspace,
+                Change {
+                    at: &at,
+                    ..user(name, Some(value), why)
+                },
+            )?;
+        }
+        ["unset", name, "-m", why] => {
+            let at = now();
+            record(
+                workspace,
+                Change {
+                    at: &at,
+                    ..user(name, None, why)
+                },
+            )?;
+        }
+        ["history", name] => {
+            let log = read(workspace)?;
+            // Refuses a name teeka doesn't know, rather than print nothing.
+            resolve(&log, name, None)?;
+            for e in log.history(name) {
+                let evidence = e.evidence.as_deref().map(|e| format!("\t{}", one_line(e)));
+                let layer = match e.layer {
+                    Layer::Tuned => "tuned",
+                    Layer::User => "user",
+                };
+                println!(
+                    "{}\t{layer}\t{} -> {}\t{}\t{}{}",
+                    e.at,
+                    fmt(e.was),
+                    fmt(e.value),
+                    one_line(&e.by),
+                    one_line(&e.why),
+                    evidence.unwrap_or_default()
+                );
+            }
+        }
+        _ => return Err(USAGE.into()),
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -207,6 +313,9 @@ fn main() -> ExitCode {
         ["deny", p] => deny(p),
         ["write"] => write(),
         ["status"] => status(),
+        ["settings", rest @ ..] => settings(rest),
+        // Scaffolding: #13 refits tuned settings from logged cases here.
+        ["tune"] => Err("teeka tune is not implemented yet (d3banjan/teeka#13)".into()),
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);

@@ -10,7 +10,7 @@ pijul-core store; the core knows nothing about pijul or file formats.
 
 ## Status
 
-Two library crates and the `teeka` CLI exist so far.
+Three library crates and the `teeka` CLI exist so far.
 
 `crates/teeka-core` (Apache-2.0, no pijul):
 
@@ -62,6 +62,17 @@ Two library crates and the `teeka` CLI exist so far.
 - The design and build order are in
   [docs/teeka-store-spec.md](docs/teeka-store-spec.md).
 
+`crates/teeka-settings` (Apache-2.0, no I/O):
+
+- Settings shared by the CLI and a later GUI or webapp: a fixed list of
+  typed keys (`KEYS`), each with a default and a range.
+- An append-only change log, `.teeka/settings.jsonl`: one JSON line per
+  change saying when, which layer (`tuned` or `user`), the new and
+  previous value, who, why, and optionally the evidence. It is both the
+  store and the audit trail.
+- `resolve` gives the effective value: default, then tuned, then user
+  override, then a flag on one run (never stored).
+
 `crates/teeka-cli` (GPL-3.0-or-later, the `teeka` binary):
 
 - `teeka import plan SOURCE --into DIR` and `teeka import apply ID` bring a
@@ -72,6 +83,9 @@ Two library crates and the `teeka` CLI exist so far.
   writes approved files not on disk yet (after an approve that stopped
   partway); `teeka status` lists open proposals and files not as
   approved.
+- `teeka settings show|get|history` read the settings;
+  `teeka settings set KEY VALUE -m WHY` and `unset KEY -m WHY` record a
+  user override, refusing a change without a reason.
 - `teeka reanchor` re-anchors quote selectors for the benchmark.
 
 ### How quote re-anchoring works
@@ -89,7 +103,8 @@ snapshots (web pages have no history here) and for phrases inside a section:
 
 ### Licensing
 
-The core stays Apache-2.0. `teeka-store` wraps pijul-core
+The core and `teeka-settings` stay Apache-2.0, so a GUI can embed them
+without the store. `teeka-store` wraps pijul-core
 (GPL-2.0-or-later) and is GPL-3.0-or-later, with its own `LICENSE`. The
 `teeka` CLI (`crates/teeka-cli`) links the store, so it is
 GPL-3.0-or-later too, with its own `LICENSE`.

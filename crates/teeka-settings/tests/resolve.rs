@@ -1,0 +1,54 @@
+use teeka_settings::{Change, Layer, Log, Source, resolve};
+
+const CUTOFF: &str = "dedupe.similarity_cutoff";
+
+fn set(log: &mut Log, layer: Layer, value: f64) {
+    log.record(Change {
+        key: CUTOFF,
+        layer,
+        value: Some(value),
+        by: "test",
+        why: "test",
+        evidence: None,
+        at: "t",
+    })
+    .unwrap();
+}
+
+#[test]
+fn default_then_tuned_then_user_then_flag() {
+    let mut log = Log::default();
+    let r = resolve(&log, CUTOFF, None).unwrap();
+    assert_eq!((r.value, r.source), (0.34, Source::Default));
+
+    set(&mut log, Layer::Tuned, 0.41);
+    let r = resolve(&log, CUTOFF, None).unwrap();
+    assert_eq!((r.value, r.source), (0.41, Source::Tuned));
+
+    set(&mut log, Layer::User, 0.45);
+    let r = resolve(&log, CUTOFF, None).unwrap();
+    assert_eq!((r.value, r.source), (0.45, Source::User));
+    assert_eq!(
+        (r.tuned, r.user, r.key.default),
+        (Some(0.41), Some(0.45), 0.34)
+    );
+
+    let r = resolve(&log, CUTOFF, Some(0.5)).unwrap();
+    assert_eq!((r.value, r.source), (0.5, Source::Flag));
+}
+
+#[test]
+fn a_user_override_wins_over_a_later_tuned_value() {
+    let mut log = Log::default();
+    set(&mut log, Layer::User, 0.45);
+    set(&mut log, Layer::Tuned, 0.41);
+    let r = resolve(&log, CUTOFF, None).unwrap();
+    assert_eq!((r.value, r.source), (0.45, Source::User));
+}
+
+#[test]
+fn refuses_unknown_keys_and_out_of_range_flags() {
+    let log = Log::default();
+    assert!(resolve(&log, "dedupe.nope", None).is_err());
+    assert!(resolve(&log, CUTOFF, Some(3.0)).is_err());
+}
