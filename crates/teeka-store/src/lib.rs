@@ -1872,9 +1872,20 @@ fn not_a_symlink(path: &Path) -> Result<()> {
 /// its temporary files are named `.teeka-tmp.*`. So are other names a
 /// system may give the same directory: `TEEKA~1`, the short name Windows
 /// may give `.teeka`, and `.teeka` with code points macOS (HFS+) ignores.
+/// A workspace may be synced to any system, so names Windows cannot hold
+/// are refused too: the characters `<>:"|?*\` and control characters, a
+/// name ending in `.` or a space, and the device names (`CON`, `NUL`,
+/// `COM1` and so on, with any extension).
 pub fn check_path(path: &str) -> Result<()> {
     let plain = |c: &str| {
-        !c.is_empty() && c != "." && c != ".." && !c.contains(['\\', ':']) && !reserved(c)
+        !c.is_empty()
+            && c != "."
+            && c != ".."
+            && !c.contains(['\\', ':', '<', '>', '"', '|', '?', '*'])
+            && !c.chars().any(char::is_control)
+            && !c.ends_with(['.', ' '])
+            && !windows_device(c)
+            && !reserved(c)
     };
     if path.split('/').all(plain) {
         Ok(())
@@ -1903,6 +1914,36 @@ fn reserved(name: &str) -> bool {
         || stem
             .strip_prefix("teeka~")
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether `name` is a Windows device name (`CON`, `PRN`, `AUX`, `NUL`,
+/// `CONIN$`, `CONOUT$`, `COM1` to `COM9` and `LPT1` to `LPT9`, the digit
+/// also as `¹`, `²` or `³`), with or without an extension. Windows drops
+/// spaces before the extension, so `nul .md` is `NUL` too.
+fn windows_device(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_end_matches(' ')
+        .to_lowercase();
+    if matches!(
+        stem.as_str(),
+        "con" | "prn" | "aux" | "nul" | "conin$" | "conout$"
+    ) {
+        return true;
+    }
+    let Some(n) = stem
+        .strip_prefix("com")
+        .or_else(|| stem.strip_prefix("lpt"))
+    else {
+        return false;
+    };
+    let mut chars = n.chars();
+    matches!(
+        (chars.next(), chars.next()),
+        (Some('1'..='9' | '¹' | '²' | '³'), None)
+    )
 }
 
 /// [`Store::file_key`] inside a transaction that is already open.
