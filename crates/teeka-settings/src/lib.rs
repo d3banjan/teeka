@@ -9,6 +9,10 @@
 //! This crate does no I/O: callers read the log's text and append the
 //! lines it returns, through whatever file access they trust.
 
+mod log;
+
+pub use log::{Change, Entry, Layer, Log};
+
 /// A setting's name, meaning, default and allowed range.
 ///
 /// Every key so far is a number in a closed range. Other kinds come with
