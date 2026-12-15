@@ -105,7 +105,31 @@ impl Root {
     pub fn create(path: &Path) -> io::Result<Root> {
         match Root::open(path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                std::fs::create_dir_all(path)?;
+                // The folders to make, outermost first, so each is made
+                // and its parent synced before the next.
+                let mut missing = Vec::new();
+                let mut at = path;
+                while std::fs::symlink_metadata(at).is_err() {
+                    missing.push(at);
+                    match at.parent() {
+                        Some(parent) if !parent.as_os_str().is_empty() => at = parent,
+                        _ => break,
+                    }
+                }
+                for folder in missing.into_iter().rev() {
+                    match std::fs::create_dir(folder) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                        Err(e) => return Err(e),
+                    }
+                    if let Some(parent) = folder.parent() {
+                        let parent = match parent.as_os_str().is_empty() {
+                            true => Path::new("."),
+                            false => parent,
+                        };
+                        sync_dir(&Dir::open_ambient_dir(parent, ambient_authority())?)?;
+                    }
+                }
                 Root::open(path)
             }
             opened => opened,
@@ -129,6 +153,17 @@ impl Root {
     /// `create`, missing folders are made; without, a missing one is
     /// `NotFound`.
     fn parent<'a>(&self, rel: &'a str, create: bool) -> io::Result<(Dir, &'a str)> {
+        self.parent_making(rel, create)
+            .map(|(dir, name, _)| (dir, name))
+    }
+
+    /// [`Root::parent`], also naming the folders this call made, outermost
+    /// first: not those another process made in the meantime.
+    fn parent_making<'a>(
+        &self,
+        rel: &'a str,
+        create: bool,
+    ) -> io::Result<(Dir, &'a str, Vec<String>)> {
         let mut parts: Vec<&str> = rel.split('/').collect();
         let name = parts.pop().unwrap_or_default();
         if name.is_empty()
@@ -146,6 +181,7 @@ impl Root {
         }
         let mut dir = self.dir.try_clone()?;
         let mut at = String::new();
+        let mut made = Vec::new();
         for part in parts {
             if !at.is_empty() {
                 at.push('/');
@@ -155,18 +191,32 @@ impl Root {
                 Ok(next) => next,
                 Err(e) if e.kind() == io::ErrorKind::NotFound && create => {
                     match dir.create_dir(part) {
-                        Ok(()) => {}
+                        Ok(()) => made.push(at.clone()),
                         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                        Err(e) => return Err(e),
+                        Err(e) => {
+                            self.unmake(&made);
+                            return Err(e);
+                        }
                     }
-                    sync_dir(&dir)?;
-                    dir.open_dir_nofollow(part)
-                        .map_err(|e| self.label(&dir, part, &at, e))?
+                    let opened = sync_dir(&dir).and_then(|()| {
+                        dir.open_dir_nofollow(part)
+                            .map_err(|e| self.label(&dir, part, &at, e))
+                    });
+                    match opened {
+                        Ok(next) => next,
+                        Err(e) => {
+                            self.unmake(&made);
+                            return Err(e);
+                        }
+                    }
                 }
-                Err(e) => return Err(self.label(&dir, part, &at, e)),
+                Err(e) => {
+                    self.unmake(&made);
+                    return Err(self.label(&dir, part, &at, e));
+                }
             };
         }
-        Ok((dir, name))
+        Ok((dir, name, made))
     }
 
     /// `e` as a [`SymlinkError`] if `name` in `dir` is a symlink.
@@ -239,18 +289,43 @@ impl Root {
             .transpose()
     }
 
+    /// Make the folder at `rel` and any missing above it, each synced into
+    /// its parent.
+    pub fn create_dir_all(&self, rel: &str) -> io::Result<()> {
+        let (dir, name, made) = self.parent_making(rel, true)?;
+        match dir.create_dir(name) {
+            Ok(()) => sync_dir(&dir),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                // There already: fine if it is a folder, never a symlink.
+                dir.open_dir_nofollow(name)
+                    .map(drop)
+                    .map_err(|e| self.label(&dir, name, rel, e))
+            }
+            Err(e) => {
+                self.unmake(&made);
+                Err(e)
+            }
+        }
+    }
+
     /// Create the file at `rel`, which must not exist, with `bytes`,
-    /// synced to disk, and read-only if asked. Missing folders are made.
-    pub fn create_new(&self, rel: &str, bytes: &[u8], read_only: bool) -> io::Result<()> {
-        let (dir, name) = self.parent(rel, true)?;
+    /// synced to disk, and read-only if asked. Missing folders are made;
+    /// returns those, outermost first, so a caller can take them away
+    /// again.
+    pub fn create_new(&self, rel: &str, bytes: &[u8], read_only: bool) -> io::Result<Vec<String>> {
+        let (dir, name, made) = self.parent_making(rel, true)?;
         let mut options = OpenOptions::new();
         options
             .write(true)
             .create_new(true)
             .follow(FollowSymlinks::No);
-        let mut file = dir
-            .open_with(name, &options)
-            .map_err(|e| self.label(&dir, name, rel, e))?;
+        let mut file = match dir.open_with(name, &options) {
+            Ok(file) => file,
+            Err(e) => {
+                self.unmake(&made);
+                return Err(self.label(&dir, name, rel, e));
+            }
+        };
         let written = (|| {
             file.write_all(bytes)?;
             if read_only {
@@ -263,9 +338,19 @@ impl Root {
         if let Err(e) = written {
             drop(file);
             let _ = self.remove_file(rel);
+            self.unmake(&made);
             return Err(e);
         }
-        sync_dir(&dir)
+        sync_dir(&dir)?;
+        Ok(made)
+    }
+
+    /// Take away the folders a call made (outermost first, as
+    /// [`Root::parent_making`] names them) after it failed, if empty.
+    fn unmake(&self, made: &[String]) {
+        for folder in made.iter().rev() {
+            let _ = self.remove_empty_dir(folder);
+        }
     }
 
     /// Replace the file at `rel` with `bytes` so that a crash or power loss
@@ -273,7 +358,7 @@ impl Root {
     /// it under a `.teeka-tmp.` name (never a document's), renamed over it,
     /// and the folder synced. Missing folders are made.
     pub fn write(&self, rel: &str, bytes: &[u8]) -> io::Result<()> {
-        let (dir, name) = self.parent(rel, true)?;
+        let (dir, name, made) = self.parent_making(rel, true)?;
         // A name too long to take the prefix (most file systems allow 255
         // bytes) is replaced by its hash.
         let tmp = if name.len() + ".teeka-tmp.".len() > 255 {
@@ -292,9 +377,13 @@ impl Root {
             Some((folder, _)) => format!("{folder}/{tmp}"),
             None => tmp.clone(),
         };
-        let mut file = dir
-            .open_with(&tmp, &options)
-            .map_err(|e| self.label(&dir, &tmp, &tmp_rel, e))?;
+        let mut file = match dir.open_with(&tmp, &options) {
+            Ok(file) => file,
+            Err(e) => {
+                self.unmake(&made);
+                return Err(self.label(&dir, &tmp, &tmp_rel, e));
+            }
+        };
         let written = (|| {
             file.write_all(bytes)?;
             file.sync_all()?;
@@ -303,16 +392,19 @@ impl Root {
         drop(file);
         if let Err(e) = written {
             let _ = dir.remove_file(&tmp);
+            self.unmake(&made);
             return Err(e);
         }
         sync_dir(&dir)
     }
 
-    /// Move the file at `from` over `to`, which may exist. On Windows a
-    /// read-only file at `to` is made writable first, or the rename fails.
+    /// Move the file at `from` over `to`, which may exist, in a folder that
+    /// already does. On Windows a read-only file at `to` is made writable
+    /// first, or the rename fails.
     pub fn rename(&self, from: &str, to: &str) -> io::Result<()> {
         let (from_dir, from_name) = self.parent(from, false)?;
-        let (to_dir, to_name) = self.parent(to, true)?;
+        // The target's folder must exist: a rename that fails makes none.
+        let (to_dir, to_name) = self.parent(to, false)?;
         replaceable(&to_dir, to_name)?;
         from_dir.rename(from_name, &to_dir, to_name)?;
         sync_dir(&to_dir)
@@ -322,7 +414,34 @@ impl Root {
     pub fn remove_file(&self, rel: &str) -> io::Result<()> {
         let (dir, name) = self.parent(rel, false)?;
         replaceable(&dir, name)?;
-        dir.remove_file(name)
+        dir.remove_file(name)?;
+        sync_dir(&dir)
+    }
+
+    /// Remove the folder at `rel` if it is empty; a folder with anything
+    /// in it, or none there, is left as it is.
+    pub fn remove_empty_dir(&self, rel: &str) -> io::Result<()> {
+        let (dir, name) = match self.parent(rel, false) {
+            Ok(found) => found,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        match dir.symlink_metadata(name) {
+            Ok(m) if m.is_dir() => {}
+            _ => return Ok(()),
+        }
+        match dir.remove_dir(name) {
+            Ok(()) => sync_dir(&dir),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+                ) =>
+            {
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// The names in the folder at `rel` (`""` for the root itself); empty

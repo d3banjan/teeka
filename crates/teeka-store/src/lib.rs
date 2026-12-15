@@ -70,6 +70,8 @@ pub enum Error {
     NoIntent,
     #[error("no open proposal {0}")]
     NoProposal(ProposalId),
+    #[error("{0} is approved, but finishing it failed: {1}")]
+    Approved(ProposalId, Box<Error>),
     #[error("a file {0} changes was changed since it was opened; merging is not supported yet")]
     NeedsMerge(ProposalId),
     #[error("unreadable proposal file for {0}")]
@@ -270,7 +272,7 @@ impl Store {
             "proposals",
             "sidecars",
             "log",
-            "cache",
+            "ids",
             "imports",
         ] {
             not_a_symlink(&match part {
@@ -280,8 +282,10 @@ impl Store {
         }
         let pristine_dir = dir.join("pristine");
         let changes_dir = dir.join("changes");
-        std::fs::create_dir_all(&pristine_dir)?;
-        std::fs::create_dir_all(&changes_dir)?;
+        // Made through the handle, so each new folder is synced into its
+        // parent: `.teeka` itself too.
+        files.create_dir_all(&format!("{STORE_DIR}/pristine"))?;
+        files.create_dir_all(&format!("{STORE_DIR}/changes"))?;
         let pristine =
             Pristine::new(pristine_dir.join("db")).map_err(|e| Error::Pristine(e.to_string()))?;
         let changes = FileSystem::from_changes(changes_dir, CHANGE_CACHE);
@@ -994,11 +998,14 @@ impl Store {
     /// then the proposal file is removed. A crash between the two leaves a
     /// proposal whose patches are all logged, which the next open closes;
     /// a crash before the commit leaves the pristine behind, which the
-    /// next open rebuilds.
+    /// next open rebuilds. A failure once the patches are logged is
+    /// [`Error::Approved`]: the proposal stands, and this `Store` should be
+    /// opened again before it is used.
     pub fn approve(&mut self, p: ProposalId) -> Result<Vec<Hash>> {
         let proposal = self.proposal(p)?;
         let log = self.log()?;
         let since = log.get(proposal.base..).ok_or(Error::BadProposal(p))?;
+        let logged_before = log.len();
         let ours = self.files_touched(&proposal.patches)?;
         if !self.files_touched(since)?.is_disjoint(&ours) {
             return Err(Error::NeedsMerge(p));
@@ -1012,9 +1019,29 @@ impl Store {
         }
         drop(main);
         self.drop_proposal_channel(&txn, p)?;
-        self.append_log(&proposal.patches)?;
-        self.files.remove_file(&proposal_rel(p))?;
-        txn.commit().map_err(pijul)?;
+        if let Err(e) = self.append_log(&proposal.patches) {
+            // The log is replaced before its folder is synced: if that
+            // last step failed, the patches are logged all the same.
+            // An empty proposal leaves the log as it was, which says nothing
+            // about whether this write landed.
+            let logged = self.log().is_ok_and(|log| {
+                !proposal.patches.is_empty()
+                    && log.len() == logged_before + proposal.patches.len()
+                    && log.ends_with(&proposal.patches)
+            });
+            return Err(match logged {
+                true => Error::Approved(p, Box::new(e)),
+                false => e,
+            });
+        }
+        // Logged is approved. What is left only tidies up: a proposal file
+        // left open is closed, and a pristine out of step rebuilt, the next
+        // time the store opens.
+        let finish = || -> Result<()> {
+            self.files.remove_file(&proposal_rel(p))?;
+            txn.commit().map_err(pijul)
+        };
+        finish().map_err(|e| Error::Approved(p, Box::new(e)))?;
         Ok(proposal.patches)
     }
 
@@ -1315,9 +1342,9 @@ impl Store {
     /// of each vertex that a patch on `at` added to this file), and the
     /// ID maps of the moves into it.
     ///
-    /// For `main` these are cached in `.teeka/cache/<path>.ids` along with
-    /// how much of the log they cover, so only patches logged since are
-    /// read. A proposal starts from `main`'s history at its base, when the
+    /// For `main` these are cached in `.teeka/ids/<hash of path>.ids`
+    /// along with how much of the log they cover, so only patches logged
+    /// since are read. A proposal starts from `main`'s history at its base, when the
     /// cache covers exactly that, and adds its own patches.
     fn history(&self, path: &str, at: Channel) -> Result<History> {
         let file = self.file_key(path)?;
@@ -1338,7 +1365,9 @@ impl Store {
             .ok_or(Error::BadLog(format!("{upto} entries")))?;
         self.scan(&base[from..], file, &mut history)?;
         if at == Channel::Main && from != upto {
-            self.write_cache(path, base, &history)?;
+            // Only a cache: one that cannot be written costs time next
+            // view, never this one.
+            let _ = self.write_cache(path, base, &history);
         }
         self.scan(&own, file, &mut history)?;
         Ok(history)
@@ -1520,6 +1549,9 @@ impl Store {
         let hash = self
             .changes
             .save_change(&mut change, |_, _| Ok::<_, Error>(()))?;
+        // On disk before any proposal or log line names it: pijul renames
+        // the change file into place without syncing.
+        self.sync_change(&hash)?;
         pijul_core::apply::apply_local_change(
             &mut *txn.write(),
             channel,
@@ -1529,6 +1561,31 @@ impl Store {
         )
         .map_err(pijul)?;
         Ok(hash)
+    }
+}
+
+impl Store {
+    /// Flush change `hash`'s file, the folder it was renamed into, and
+    /// that folder's entry in `changes/`.
+    fn sync_change(&self, hash: &Hash) -> Result<()> {
+        let file = self.changes.filename(hash);
+        // Windows flushes only a file opened for writing.
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(cfg!(windows))
+            .open(&file)?
+            .sync_all()?;
+        #[cfg(unix)]
+        {
+            let mut folder = file.parent();
+            for _ in 0..2 {
+                if let Some(dir) = folder {
+                    std::fs::File::open(dir)?.sync_all()?;
+                    folder = dir.parent();
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1719,7 +1776,7 @@ struct History {
 
 /// First line of a cache file, before the log count. It names the format,
 /// so a cache written by an older version is rebuilt rather than misread.
-const CACHE_HEADER: &str = "v2 log ";
+const CACHE_HEADER: &str = "v3 log ";
 
 /// A line ID as `Display` writes it: `change@offset`.
 fn parse_id(s: &str) -> Option<LineId> {
@@ -1827,8 +1884,12 @@ fn sidecar_rel(path: &str) -> String {
     format!(".teeka/sidecars/{path}")
 }
 
+/// The ID cache of `path`: one flat folder, each named by its path's
+/// hash, so no name is too long and no document's name can collide with
+/// another's cache. The folder is new with this layout (the old one was
+/// `cache/`, by path), so nothing an older version left can be in the way.
 fn cache_rel(path: &str) -> String {
-    format!(".teeka/cache/{path}.ids")
+    format!(".teeka/ids/{}.ids", blake3::hash(path.as_bytes()).to_hex())
 }
 
 /// Refuse `path` if it is a symlink; a missing path is fine.

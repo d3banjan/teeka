@@ -227,7 +227,7 @@ pub fn plan(workspace: &Path, source: &Path, into: &Path) -> Result<Plan, String
         // never write over it, take the next one. A write that fails
         // partway leaves no half plan to apply.
         match files.create_new(&rel, text.as_bytes(), false) {
-            Ok(()) => return Ok(plan),
+            Ok(_) => return Ok(plan),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 plan.id = next(plan.id, &workspace.join(IMPORTS))?;
             }

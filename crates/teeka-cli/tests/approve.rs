@@ -323,3 +323,85 @@ fn deny_closes_a_proposal_and_frees_its_paths() {
     let q = proposal_with_new_note(ws.path());
     workspace::approve(ws.path(), q).unwrap();
 }
+
+#[test]
+fn a_failed_approve_leaves_no_folders_it_made() {
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::write(ws.path().join("a.md"), "one\n").unwrap();
+    let mut store = Store::open(ws.path()).unwrap();
+    store.track("a.md", "one\n").unwrap();
+    let first = store.open_proposal("Edit a").unwrap();
+    store.stage_text(first, "a.md", "one, edited\n").unwrap();
+    let second = store.open_proposal("Edit a and add a note").unwrap();
+    store
+        .stage_text(second, "a.md", "one, also edited\n")
+        .unwrap();
+    store.stage_new(second, "new/deep/b.md", "b\n").unwrap();
+    drop(store);
+    workspace::approve(ws.path(), first).unwrap();
+
+    // The second proposal is behind the first on a.md: refused after its
+    // files were staged, and the folders made for them go too.
+    assert!(workspace::approve(ws.path(), second).is_err());
+    assert!(!ws.path().join("new").exists());
+}
+
+/// Make `dir` read-only; `false` if that stops nothing (running as root).
+#[cfg(unix)]
+fn read_only_dir(dir: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let probe = dir.join(".probe");
+    if std::fs::write(&probe, "").is_ok() {
+        let _ = std::fs::remove_file(probe);
+        return false;
+    }
+    true
+}
+
+#[cfg(unix)]
+#[test]
+fn an_approve_that_cannot_close_its_proposal_still_stands() {
+    use std::os::unix::fs::PermissionsExt;
+    let ws = tempfile::tempdir().unwrap();
+    let p = proposal_with_new_note(ws.path());
+    let proposals = ws.path().join(".teeka/proposals");
+    if !read_only_dir(&proposals) {
+        eprintln!("skipped: permissions do not apply to this user");
+        return;
+    }
+    // Logged, then the proposal file cannot be removed.
+    let err = workspace::approve(ws.path(), p).unwrap_err();
+    std::fs::set_permissions(&proposals, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(err.contains("is approved"), "{err}");
+    assert!(err.contains("teeka write"), "{err}");
+
+    // The next run closes it and writes its files.
+    assert_eq!(
+        workspace::write(ws.path()).unwrap(),
+        ["projects/demo/notes.md"]
+    );
+    let status = workspace::status(ws.path()).unwrap();
+    assert!(status.proposals.is_empty() && status.files.is_empty());
+}
+
+#[test]
+fn a_failed_approve_leaves_no_folder_someone_else_made() {
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::write(ws.path().join("a.md"), "one\n").unwrap();
+    let mut store = Store::open(ws.path()).unwrap();
+    store.track("a.md", "one\n").unwrap();
+    let first = store.open_proposal("Edit a").unwrap();
+    store.stage_text(first, "a.md", "one, edited\n").unwrap();
+    let second = store.open_proposal("Edit a and add a note").unwrap();
+    store
+        .stage_text(second, "a.md", "one, also edited\n")
+        .unwrap();
+    store.stage_new(second, "kept/b.md", "b\n").unwrap();
+    drop(store);
+    workspace::approve(ws.path(), first).unwrap();
+    // An empty folder that was there before approve is not approve's.
+    std::fs::create_dir(ws.path().join("kept")).unwrap();
+    assert!(workspace::approve(ws.path(), second).is_err());
+    assert!(ws.path().join("kept").is_dir());
+}

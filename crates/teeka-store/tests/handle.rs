@@ -137,3 +137,62 @@ fn a_symlinked_temp_name_is_named_and_a_failed_write_leaves_no_temp() {
     assert!(root.write("b.md", b"one\n").is_err());
     assert!(!ws.path().join(".teeka-tmp.b.md").exists());
 }
+
+#[test]
+fn a_rename_into_a_missing_folder_fails_and_makes_none() {
+    let ws = tempfile::tempdir().unwrap();
+    let root = Root::open(ws.path()).unwrap();
+    root.create_new("a.md", b"one\n", false).unwrap();
+    assert!(root.rename("a.md", "missing/a.md").is_err());
+    assert!(!ws.path().join("missing").exists());
+    assert!(ws.path().join("a.md").is_file());
+}
+
+#[test]
+fn only_an_empty_folder_is_removed_and_made_folders_are_named() {
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::create_dir(ws.path().join("old")).unwrap();
+    let root = Root::open(ws.path()).unwrap();
+    // Only the folders this call made are named.
+    assert_eq!(
+        root.create_new("old/new/deep/a.md", b"a\n", false).unwrap(),
+        ["old/new", "old/new/deep"]
+    );
+    root.remove_empty_dir("old/new").unwrap();
+    assert!(ws.path().join("old/new/deep/a.md").is_file());
+    root.remove_file("old/new/deep/a.md").unwrap();
+    root.remove_empty_dir("old/new/deep").unwrap();
+    root.remove_empty_dir("old/new").unwrap();
+    assert!(!ws.path().join("old/new").exists());
+    root.remove_empty_dir("old/missing").unwrap();
+    symlink(ws.path().join("old"), ws.path().join("link")).unwrap();
+    root.remove_empty_dir("link").unwrap();
+    assert!(ws.path().join("link").symlink_metadata().is_ok());
+}
+
+#[test]
+fn a_failed_create_takes_away_the_folders_it_made() {
+    let ws = tempfile::tempdir().unwrap();
+    let root = Root::open(ws.path()).unwrap();
+    // The folders are made, then the name is too long to create.
+    let rel = format!("new/deep/{}", "n".repeat(300));
+    assert!(root.create_new(&rel, b"a\n", false).is_err());
+    assert!(!ws.path().join("new").exists());
+}
+
+#[test]
+fn a_failed_write_takes_away_the_folders_it_made() {
+    let ws = tempfile::tempdir().unwrap();
+    let root = Root::open(ws.path()).unwrap();
+    // The temp name is hashed, so the failure is the rename onto a folder
+    // already there.
+    std::fs::create_dir(ws.path().join("old")).unwrap();
+    let rel = "old/new/x.md";
+    std::fs::create_dir_all(ws.path().join("old/new/x.md/inner")).unwrap();
+    assert!(root.write(rel, b"a\n").is_err());
+    assert!(ws.path().join("old/new").exists()); // not made by write
+
+    let long = format!("fresh/deep/{}", "n".repeat(300));
+    assert!(root.write(&long, b"a\n").is_err());
+    assert!(!ws.path().join("fresh").exists());
+}

@@ -155,7 +155,7 @@ fn a_pointer_follows_a_moved_section_before_and_after_approval() {
     check(&store, Channel::Main);
     // The moves are cached with the IDs, and rebuilt from the log alike.
     check(&store, Channel::Main);
-    std::fs::remove_dir_all(ws.path().join(STORE_DIR).join("cache")).unwrap();
+    std::fs::remove_dir_all(ws.path().join(STORE_DIR).join("ids")).unwrap();
     check(&store, Channel::Main);
 }
 
