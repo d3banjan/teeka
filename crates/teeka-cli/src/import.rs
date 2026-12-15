@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use teeka_store::handle::Root;
 use teeka_store::{ProposalId, Store};
 
 /// An import plan's number: `i<n>`, kept in `.teeka/imports/i<n>.tsv`.
@@ -93,6 +94,9 @@ pub fn plan(workspace: &Path, source: &Path, into: &Path) -> Result<Plan, String
     check_source(workspace, source, into)?;
     let commit = git(source, &["rev-parse", "HEAD"])?.trim().to_string();
     let modified = modified_files(source)?;
+    // Files are looked at through one handle on the source, never through
+    // a symlink, as apply will read them.
+    let files = Root::open(source).map_err(|e| format!("{}: {e}", source.display()))?;
     let mut rows = Vec::new();
     for entry in git(source, &["ls-files", "-s", "-z"])?.split_terminator('\0') {
         let (meta, path) = entry
@@ -104,7 +108,8 @@ pub fn plan(workspace: &Path, source: &Path, into: &Path) -> Result<Plan, String
         if unmerged && rows.last().is_some_and(|r: &Row| r.path == Path::new(path)) {
             continue;
         }
-        let on_disk = std::fs::symlink_metadata(source.join(path));
+        // `Err` for a symlink on the way, which apply would not follow.
+        let on_disk = files.metadata(path);
         let (action, reason) = if unmerged {
             // The working copy may hold conflict markers; cite, never copy.
             (Action::Cite, "unmerged")
@@ -112,11 +117,14 @@ pub fn plan(workspace: &Path, source: &Path, into: &Path) -> Result<Plan, String
             (Action::Cite, "submodule")
         } else if meta.starts_with("120000 ") {
             (Action::Cite, "symlink")
-        } else if on_disk.is_err() {
+        } else if on_disk.as_ref().is_ok_and(|m| m.is_none()) {
             // Still in the commit, so it can be cited; there is nothing
             // to copy.
             (Action::Cite, "deleted in the working tree")
-        } else if !on_disk.as_ref().is_ok_and(|m| m.is_file()) {
+        } else if !on_disk
+            .as_ref()
+            .is_ok_and(|m| m.as_ref().is_some_and(|m| m.is_file()))
+        {
             // A directory, socket or FIFO cannot be read as a note (a FIFO
             // would block apply).
             (Action::Cite, "not a regular file in the working tree")
@@ -131,8 +139,9 @@ pub fn plan(workspace: &Path, source: &Path, into: &Path) -> Result<Plan, String
                 .is_some_and(|top| top.eq_ignore_ascii_case("SOURCE.md"))
             {
                 (Action::Cite, "named like the source note")
-            } else if std::fs::read(source.join(path))
-                .map(|b| String::from_utf8(b).is_err())
+            } else if files
+                .read(path)
+                .map(|b| b.is_none_or(|b| String::from_utf8(b).is_err()))
                 .unwrap_or(true)
             {
                 (Action::Cite, "not UTF-8 text")
@@ -209,44 +218,34 @@ pub fn plan(workspace: &Path, source: &Path, into: &Path) -> Result<Plan, String
     };
     // Made before any file is, so a plan that can't be written leaves none.
     let text = plan.to_text()?;
+    // The plan is written inside the workspace, never through a symlink;
+    // a workspace not made yet is made now.
+    let files = Root::create(workspace).map_err(|e| format!("{}: {e}", workspace.display()))?;
     loop {
-        let file = plan_path(workspace, plan.id);
-        // The plan is written inside the workspace, never through a symlink.
-        no_symlinks(workspace, file.strip_prefix(workspace).expect("under it"))?;
-        std::fs::create_dir_all(file.parent().expect("plan files live in a directory"))
-            .map_err(|e| e.to_string())?;
+        let rel = plan_rel(plan.id);
         // Another plan made at the same moment may have taken this ID;
-        // never write over it, take the next one.
-        let opened = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&file);
-        match opened {
-            Ok(mut out) => {
-                use std::io::Write;
-                if let Err(e) = out.write_all(text.as_bytes()) {
-                    // Half a plan must not be left to apply.
-                    let _ = std::fs::remove_file(&file);
-                    return Err(format!("{}: {e}", file.display()));
-                }
-                return Ok(plan);
-            }
+        // never write over it, take the next one. A write that fails
+        // partway leaves no half plan to apply.
+        match files.create_new(&rel, text.as_bytes(), false) {
+            Ok(()) => return Ok(plan),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                plan.id = next(
-                    plan.id,
-                    file.parent().expect("plan files live in a directory"),
-                )?;
+                plan.id = next(plan.id, &workspace.join(IMPORTS))?;
             }
-            Err(e) => return Err(format!("{}: {e}", file.display())),
+            Err(e) => return Err(format!("{}: {e}", workspace.join(rel).display())),
         }
     }
 }
 
 /// Read plan `id` back from the workspace, with any edits made to it.
 pub fn read_plan(workspace: &Path, id: ImportId) -> Result<Plan, String> {
-    let file = plan_path(workspace, id);
-    let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-    Plan::from_text(id, &text).map_err(|e| format!("{}: {e}", file.display()))
+    let file = workspace.join(plan_rel(id));
+    let fail = |e: &dyn std::fmt::Display| format!("{}: {e}", file.display());
+    let files = Root::open(workspace).map_err(|e| fail(&e))?;
+    let text = files
+        .read_to_string(&plan_rel(id))
+        .map_err(|e| fail(&e))?
+        .ok_or_else(|| fail(&"no such plan"))?;
+    Plan::from_text(id, &text).map_err(|e| fail(&e))
 }
 
 impl Plan {
@@ -413,29 +412,31 @@ fn uncommitted_digest(source: &Path, modified: &[PathBuf]) -> Result<String, Str
     Ok(format!("blake3:{}", hash.finalize().to_hex()))
 }
 
-fn plan_path(workspace: &Path, id: ImportId) -> PathBuf {
-    workspace
-        .join(".teeka")
-        .join("imports")
-        .join(format!("{id}.tsv"))
+/// Where plans are kept, under the workspace.
+const IMPORTS: &str = ".teeka/imports";
+
+fn plan_rel(id: ImportId) -> String {
+    format!("{IMPORTS}/{id}.tsv")
 }
 
 /// One past the highest plan number in the workspace.
 fn next_id(workspace: &Path) -> Result<ImportId, String> {
-    let dir = workspace.join(".teeka").join("imports");
+    let dir = workspace.join(IMPORTS);
+    let files = match Root::open(workspace) {
+        Ok(files) => files,
+        // A workspace not made yet has no plans.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ImportId(1)),
+        Err(e) => return Err(format!("{}: {e}", workspace.display())),
+    };
     let mut last = 0;
-    match std::fs::read_dir(&dir) {
-        Ok(entries) => {
-            for entry in entries {
-                let name = entry.map_err(|e| e.to_string())?.file_name();
-                let n = name
-                    .to_str()
-                    .and_then(|n| n.strip_prefix('i')?.strip_suffix(".tsv")?.parse().ok());
-                last = last.max(n.unwrap_or(0));
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    for name in files
+        .names(IMPORTS)
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+    {
+        let n = name
+            .strip_prefix('i')
+            .and_then(|n| n.strip_suffix(".tsv")?.parse().ok());
+        last = last.max(n.unwrap_or(0));
     }
     next(ImportId(last), &dir)
 }
@@ -691,6 +692,9 @@ pub fn apply(workspace: &Path, plan: &Plan) -> Result<Applied, String> {
         // In NFC, as the store keeps names; SOURCE.md keeps the source's.
         Ok(teeka_store::canonical(&format!("{into}/{}", rel.join("/"))))
     };
+    // Opened once: every copy is read relative to this handle.
+    let source = Root::open(&plan.source.root)
+        .map_err(|e| format!("{}: {e}", plan.source.root.display()))?;
     let mut files = Vec::new();
     // Every copy that cannot be made, at once, so one run names them all.
     let mut refused = Vec::new();
@@ -706,7 +710,7 @@ pub fn apply(workspace: &Path, plan: &Plan) -> Result<Applied, String> {
             ));
             continue;
         }
-        match read_copy(&plan.source.root, &row.path) {
+        match read_copy(&source, &row.path) {
             Ok(text) => files.push((to, text)),
             Err(e) => refused.push(e),
         }
@@ -750,29 +754,6 @@ pub fn apply(workspace: &Path, plan: &Plan) -> Result<Applied, String> {
             .count(),
         proposal: p,
     })
-}
-
-/// Refuse `path` if it, or any directory between `root` and it, is a
-/// symlink, which could point outside `root`.
-pub(crate) fn no_symlinks(root: &Path, path: &Path) -> Result<(), String> {
-    let mut at = root.to_path_buf();
-    for part in path.components() {
-        at.push(part);
-        match std::fs::symlink_metadata(&at) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(format!(
-                    "{}: {} is a symlink, which could point outside {}",
-                    path.display(),
-                    at.display(),
-                    root.display()
-                ));
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(format!("{}: {e}", path.display())),
-        }
-    }
-    Ok(())
 }
 
 /// Refuse a source whose commit, set of uncommitted files, or any file
@@ -908,18 +889,32 @@ fn fold(name: &str) -> String {
     teeka_store::canonical(&name.to_uppercase().to_lowercase())
 }
 
-/// The text of a `copy` row, read from the source.
-fn read_copy(root: &Path, path: &Path) -> Result<String, String> {
-    no_symlinks(root, path)?;
-    let from = root.join(path);
-    // Checked first: reading a FIFO would block.
-    if !std::fs::symlink_metadata(&from).is_ok_and(|m| m.is_file()) {
-        return Err(format!(
-            "{}: not a regular file; cite it instead",
-            from.display()
-        ));
-    }
-    let bytes = std::fs::read(&from).map_err(|e| format!("{}: {e}", from.display()))?;
+/// The text of a `copy` row, read from the source through its handle:
+/// never through a symlink (which could point outside the source), and
+/// never a FIFO or other file that is not a regular one.
+fn read_copy(source: &Root, path: &Path) -> Result<String, String> {
+    let from = source.path().join(path);
+    let rel = path
+        .to_str()
+        .ok_or_else(|| format!("not a UTF-8 path: {}", from.display()))?;
+    let bytes = match source.read(rel) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Err(format!("{}: not found", from.display())),
+        Err(e) if teeka_store::handle::symlink_in(&e).is_some() => {
+            return Err(format!(
+                "{}: {e}, which could point outside {}",
+                from.display(),
+                source.path().display()
+            ));
+        }
+        Err(e) if teeka_store::handle::not_a_file_in(&e).is_some() => {
+            return Err(format!(
+                "{}: not a regular file; cite it instead",
+                from.display()
+            ));
+        }
+        Err(e) => return Err(format!("{}: {e}", from.display())),
+    };
     String::from_utf8(bytes)
         .map_err(|_| format!("{}: not UTF-8 text; cite it instead", from.display()))
 }
