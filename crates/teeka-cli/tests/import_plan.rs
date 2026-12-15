@@ -319,6 +319,8 @@ fn a_note_apply_could_not_copy_is_cited() {
     write(d, "SOURCE.md", "the source's own\n");
     write(d, "odd:name.md", "colon\n");
     write(d, ".teeka-notes/x.md", "reserved\n");
+    write(d, "why?.md", "Windows cannot hold it\n");
+    write(d, "nul .md", "a device name on Windows\n");
     git(d, &["add", "-A"]);
     git(d, &["commit", "-q", "-m", "odd notes"]);
     let ws = tempfile::tempdir().unwrap();
@@ -328,6 +330,8 @@ fn a_note_apply_could_not_copy_is_cited() {
         ("SOURCE.md", "named like the source note"),
         ("odd:name.md", "a name teeka cannot store"),
         (".teeka-notes/x.md", "a name teeka cannot store"),
+        ("why?.md", "a name teeka cannot store"),
+        ("nul .md", "a name teeka cannot store"),
     ] {
         let r = row(&plan, path);
         assert_eq!(

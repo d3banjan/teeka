@@ -27,3 +27,37 @@ fn the_store_s_own_name_is_refused_in_any_case() {
         store.track(path, "x\n").unwrap();
     }
 }
+
+#[test]
+fn names_windows_cannot_hold_are_refused() {
+    let ws = tempfile::tempdir().unwrap();
+    let mut store = Store::open(ws.path()).unwrap();
+    for path in [
+        "CON.md",
+        "notes/nul",
+        "Com1.txt",
+        "nul .md",
+        "COM1 .txt",
+        "lpt9.md",
+        "COM¹.md",
+        "lpt³.md",
+        "CONIN$",
+        "conout$.txt",
+        "a?.md",
+        "a*b.md",
+        "q\"x.md",
+        "<x>.md",
+        "a|b.md",
+        "tab\there.md",
+        "trailing.",
+        "notes /x.md",
+    ] {
+        assert!(
+            matches!(store.track(path, "x\n"), Err(Error::BadPath(_))),
+            "{path:?}"
+        );
+    }
+    for path in ["console.md", "con-notes.md", "com10.md", "a.b.md"] {
+        store.track(path, "x\n").unwrap();
+    }
+}

@@ -99,6 +99,12 @@ deleted in the working tree or the index, or any other tracked file is
 Project-specific calls, such as a generated note to cite or a JSON
 record to copy, are edits to the plan.
 
+A name teeka cannot store is one that a system the workspace may be
+synced to could not hold, or would take for the store's own: one starting
+with `.teeka` in any case, a Windows device name such as `CON` or
+`nul.md`, one holding any of `<>:"|?*\` or a control character, or one
+ending in a dot or a space.
+
 `commit` is the source's full commit hash (shortened above). `modified`
 lists tracked files with uncommitted changes, whose copies are not at
 `commit`. Files git ignores are not listed.
