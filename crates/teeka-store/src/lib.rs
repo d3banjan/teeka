@@ -280,8 +280,10 @@ impl Store {
         }
         let pristine_dir = dir.join("pristine");
         let changes_dir = dir.join("changes");
-        std::fs::create_dir_all(&pristine_dir)?;
-        std::fs::create_dir_all(&changes_dir)?;
+        // Made through the handle, so each new folder is synced into its
+        // parent: `.teeka` itself too.
+        files.create_dir_all(&format!("{STORE_DIR}/pristine"))?;
+        files.create_dir_all(&format!("{STORE_DIR}/changes"))?;
         let pristine =
             Pristine::new(pristine_dir.join("db")).map_err(|e| Error::Pristine(e.to_string()))?;
         let changes = FileSystem::from_changes(changes_dir, CHANGE_CACHE);
@@ -1520,6 +1522,9 @@ impl Store {
         let hash = self
             .changes
             .save_change(&mut change, |_, _| Ok::<_, Error>(()))?;
+        // On disk before any proposal or log line names it: pijul renames
+        // the change file into place without syncing.
+        self.sync_change(&hash)?;
         pijul_core::apply::apply_local_change(
             &mut *txn.write(),
             channel,
@@ -1529,6 +1534,31 @@ impl Store {
         )
         .map_err(pijul)?;
         Ok(hash)
+    }
+}
+
+impl Store {
+    /// Flush change `hash`'s file, the folder it was renamed into, and
+    /// that folder's entry in `changes/`.
+    fn sync_change(&self, hash: &Hash) -> Result<()> {
+        let file = self.changes.filename(hash);
+        // Windows flushes only a file opened for writing.
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(cfg!(windows))
+            .open(&file)?
+            .sync_all()?;
+        #[cfg(unix)]
+        {
+            let mut folder = file.parent();
+            for _ in 0..2 {
+                if let Some(dir) = folder {
+                    std::fs::File::open(dir)?.sync_all()?;
+                    folder = dir.parent();
+                }
+            }
+        }
+        Ok(())
     }
 }
 

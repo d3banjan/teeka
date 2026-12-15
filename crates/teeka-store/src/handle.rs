@@ -263,6 +263,22 @@ impl Root {
             .transpose()
     }
 
+    /// Make the folder at `rel` and any missing above it, each synced into
+    /// its parent.
+    pub fn create_dir_all(&self, rel: &str) -> io::Result<()> {
+        let (dir, name) = self.parent(rel, true)?;
+        match dir.create_dir(name) {
+            Ok(()) => sync_dir(&dir),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                // There already: fine if it is a folder, never a symlink.
+                dir.open_dir_nofollow(name)
+                    .map(drop)
+                    .map_err(|e| self.label(&dir, name, rel, e))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Create the file at `rel`, which must not exist, with `bytes`,
     /// synced to disk, and read-only if asked. Missing folders are made.
     pub fn create_new(&self, rel: &str, bytes: &[u8], read_only: bool) -> io::Result<()> {
