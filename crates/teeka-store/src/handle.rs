@@ -268,12 +268,20 @@ impl Root {
         sync_dir(&dir)
     }
 
-    /// Replace the file at `rel` with `bytes`, durably: written and synced
-    /// beside it under a `.teeka-tmp.` name, then renamed over it. Missing
-    /// folders are made.
+    /// Replace the file at `rel` with `bytes` so that a crash or power loss
+    /// leaves either the old file or the new one: written and synced beside
+    /// it under a `.teeka-tmp.` name (never a document's), renamed over it,
+    /// and the folder synced. Missing folders are made.
     pub fn write(&self, rel: &str, bytes: &[u8]) -> io::Result<()> {
         let (dir, name) = self.parent(rel, true)?;
-        let tmp = format!(".teeka-tmp.{name}");
+        // A name too long to take the prefix (most file systems allow 255
+        // bytes) is replaced by its hash.
+        let tmp = if name.len() + ".teeka-tmp.".len() > 255 {
+            let hash = blake3::hash(name.as_bytes()).to_hex();
+            format!(".teeka-tmp.{}", &hash.as_str()[..32])
+        } else {
+            format!(".teeka-tmp.{name}")
+        };
         let mut options = OpenOptions::new();
         options
             .write(true)

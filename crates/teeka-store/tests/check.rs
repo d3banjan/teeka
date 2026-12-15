@@ -97,3 +97,21 @@ fn check_and_baked_refuse_paths_outside_the_workspace() {
     assert!(matches!(store.check("../a.md"), Err(Error::BadPath(_))));
     assert!(matches!(store.baked("/etc/a.md"), Err(Error::BadPath(_))));
 }
+
+#[test]
+fn an_empty_document_that_is_missing_is_not_baked() {
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::write(ws.path().join("e.md"), "").unwrap();
+    let mut store = Store::open(ws.path()).unwrap();
+    store.track("e.md", "").unwrap();
+    std::fs::remove_file(ws.path().join("e.md")).unwrap();
+    assert!(matches!(store.baked("e.md"), Err(Error::NotBaked(_))));
+}
+
+#[test]
+fn a_store_opens_in_a_workspace_that_does_not_exist_yet() {
+    let parent = tempfile::tempdir().unwrap();
+    let ws = parent.path().join("new/ws");
+    Store::open(&ws).unwrap();
+    assert!(ws.join(".teeka").is_dir());
+}
