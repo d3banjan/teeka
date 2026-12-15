@@ -1,4 +1,6 @@
-//! The change log: one JSON object per line, appended, never rewritten.
+//! The change log: one JSON object per line. Lines are only added, never
+//! edited or removed; the CLI replaces the file whole on each change so a
+//! crash leaves the old log or the new one.
 //!
 //! ```text
 //! {"at":"2026-12-14T10:02:11+01:00","key":"dedupe.similarity_cutoff",
