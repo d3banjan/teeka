@@ -8,6 +8,8 @@
 //! The store never writes the user's documents. It records text it is
 //! given, one file at a time, through an in-memory working copy.
 
+pub mod handle;
+
 use pijul_core::change::{Atom, Change, ChangeHeader, Hunk, Local, NewVertex};
 use pijul_core::changestore::ChangeStore;
 use pijul_core::changestore::filesystem::FileSystem;
