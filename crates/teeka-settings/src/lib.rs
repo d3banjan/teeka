@@ -77,17 +77,32 @@ pub struct Resolved {
     pub source: Source,
     pub tuned: Option<f64>,
     pub user: Option<f64>,
+    /// Stored values left out because they are outside the key's range
+    /// today (recorded when it was wider), one note each.
+    pub ignored: Vec<String>,
 }
 
 /// The value of setting `name`: the highest of the key's default, the
-/// tuned value, the user override and `flag`.
+/// tuned value, the user override and `flag`. A stored value outside the
+/// key's range is skipped and named in [`Resolved::ignored`].
 pub fn resolve(log: &Log, name: &str, flag: Option<f64>) -> Result<Resolved, String> {
     let key = key(name).ok_or_else(|| format!("unknown setting {name}"))?;
     if let Some(f) = flag {
         key.check(f)?;
     }
-    let tuned = log.current(name, Layer::Tuned);
-    let user = log.current(name, Layer::User);
+    let mut ignored = Vec::new();
+    let mut usable = |layer: Layer, label: &str| {
+        let v = log.current(name, layer)?;
+        match key.check(v) {
+            Ok(()) => Some(v),
+            Err(e) => {
+                ignored.push(format!("{label} value ignored, {e}"));
+                None
+            }
+        }
+    };
+    let tuned = usable(Layer::Tuned, "tuned");
+    let user = usable(Layer::User, "user");
     let (value, source) = [
         (flag, Source::Flag),
         (user, Source::User),
@@ -102,6 +117,7 @@ pub fn resolve(log: &Log, name: &str, flag: Option<f64>) -> Result<Resolved, Str
         source,
         tuned,
         user,
+        ignored,
     })
 }
 

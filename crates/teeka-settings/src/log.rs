@@ -130,14 +130,21 @@ impl Log {
             why: change.why.trim().to_string(),
             evidence: change.evidence.map(str::to_string),
         };
+        if let Some(v) = entry.value {
+            key(&entry.key)
+                .ok_or_else(|| format!("unknown setting {}", entry.key))?
+                .check(v)?;
+        }
         let mut line = serde_json::to_string(&entry).map_err(|e| e.to_string())?;
         line.push('\n');
         self.push(entry)?;
         Ok(line)
     }
 
-    /// Keep `entry` if it is a change the log could record now: the one
-    /// set of checks for reading and recording alike.
+    /// Keep `entry` if it is a change the log could have recorded: the
+    /// checks reading and recording share. The range is checked only when
+    /// recording, since a value recorded under a wider range must still
+    /// read back; [`crate::resolve`] ignores it and says so.
     fn push(&mut self, entry: Entry) -> Result<(), String> {
         valid(&entry)?;
         let now = self.current(&entry.key, entry.layer);
@@ -174,10 +181,7 @@ fn unknown(raw: &serde_json::Value) -> Option<String> {
 
 /// What every entry, read or recorded, must satisfy.
 fn valid(e: &Entry) -> Result<(), String> {
-    let k = key(&e.key).ok_or_else(|| format!("unknown setting {}", e.key))?;
-    if let Some(v) = e.value {
-        k.check(v)?;
-    }
+    key(&e.key).ok_or_else(|| format!("unknown setting {}", e.key))?;
     if e.why.trim().is_empty() {
         return Err(format!("{}: a change needs a reason", e.key));
     }
