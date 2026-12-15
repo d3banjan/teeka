@@ -94,10 +94,6 @@ fn parse_refuses_lines_record_would_refuse_and_names_the_line() {
     for (bad, says) in [
         ("not json", "line 2"),
         (
-            r#"{"at":"t","key":"dedupe.nope","layer":"user","value":0.5,"was":null,"by":"me","why":"ok"}"#,
-            "unknown setting",
-        ),
-        (
             r#"{"at":"t","key":"dedupe.similarity_cutoff","layer":"user","value":7,"was":null,"by":"me","why":"ok"}"#,
             "outside",
         ),
@@ -105,8 +101,9 @@ fn parse_refuses_lines_record_would_refuse_and_names_the_line() {
             r#"{"at":"t","key":"dedupe.similarity_cutoff","layer":"user","value":0.5,"was":null,"by":"me","why":""}"#,
             "reason",
         ),
+        // A layer that isn't a name at all is an edit, not a newer teeka.
         (
-            r#"{"at":"t","key":"dedupe.similarity_cutoff","layer":"default","value":0.5,"was":null,"by":"me","why":"ok"}"#,
+            r#"{"at":"t","key":"dedupe.similarity_cutoff","layer":5,"value":0.5,"was":null,"by":"me","why":"ok"}"#,
             "line 2",
         ),
     ] {
@@ -142,4 +139,30 @@ fn parse_replays_each_line_against_the_lines_before_it() {
     }
     let ok = r#"{"at":"t","key":"dedupe.similarity_cutoff","layer":"user","value":0.5,"was":0.45,"by":"me","why":"ok"}"#;
     assert!(Log::parse(&format!("{set}\n{ok}\n")).is_ok());
+}
+
+#[test]
+fn lines_for_keys_or_layers_this_build_does_not_know_are_skipped_not_fatal() {
+    // Written by a newer teeka, or for a key since renamed or removed.
+    let set = r#"{"at":"t","key":"dedupe.similarity_cutoff","layer":"user","value":0.45,"was":null,"by":"me","why":"ok"}"#;
+    let other_key = r#"{"at":"t","key":"dedupe.renamed_later","layer":"user","value":0.5,"was":null,"by":"me","why":"ok"}"#;
+    let other_layer = r#"{"at":"t","key":"dedupe.similarity_cutoff","layer":"team","value":0.5,"was":null,"by":"me","why":"ok"}"#;
+    let log = Log::parse(&format!("{set}\n{other_key}\n{other_layer}\n")).unwrap();
+    assert_eq!(log.current(CUTOFF, Layer::User), Some(0.45));
+    assert_eq!(log.history(CUTOFF).count(), 1);
+    let skipped = log.skipped();
+    assert_eq!(skipped.len(), 2, "{skipped:?}");
+    assert!(
+        skipped[0].contains("line 2") && skipped[0].contains("dedupe.renamed_later"),
+        "{skipped:?}"
+    );
+    assert!(
+        skipped[1].contains("line 3") && skipped[1].contains("team"),
+        "{skipped:?}"
+    );
+
+    // A change can still be recorded on top of them.
+    let mut log = log;
+    log.record(change(Layer::User, Some(0.5), "after the newer lines"))
+        .unwrap();
 }

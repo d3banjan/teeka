@@ -208,6 +208,11 @@ fn settings(args: &[&str]) -> Result<(), String> {
     use teeka_cli::settings::{now, read, record};
     use teeka_settings::{Change, KEYS, Layer, Source, resolve};
     let workspace = Path::new(".");
+    // Lines a newer teeka wrote, or for a key since removed, are kept in
+    // the file but not used; say so once per run.
+    for note in read(workspace)?.skipped() {
+        eprintln!("teeka: {note}");
+    }
     let at = now();
     let user = |key, value, why| Change {
         key,
