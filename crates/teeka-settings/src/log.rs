@@ -54,7 +54,6 @@ pub struct Change<'a> {
     pub by: &'a str,
     pub why: &'a str,
     pub evidence: Option<&'a str>,
-    pub at: &'a str,
 }
 
 /// The log as read, in order.
@@ -116,12 +115,14 @@ impl Log {
     }
 
     /// Check `change`, keep it, and return the line to append to the
-    /// log file, newline included. Refused: an unknown key, a value out of
+    /// log file, newline included. `at` is when it was made (RFC 3339
+    /// with offset); a caller that writes the file takes it once it holds
+    /// the file, so the log's times follow its line order. Refused: an unknown key, a value out of
     /// range, an empty reason, clearing a layer that holds nothing, and
     /// setting the value it already holds.
-    pub fn record(&mut self, change: Change) -> Result<String, String> {
+    pub fn record(&mut self, change: Change, at: &str) -> Result<String, String> {
         let entry = Entry {
-            at: change.at.to_string(),
+            at: at.to_string(),
             key: change.key.to_string(),
             layer: change.layer,
             value: change.value,

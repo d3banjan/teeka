@@ -3,15 +3,17 @@ use teeka_settings::{Change, Layer, Log, Source, resolve};
 const CUTOFF: &str = "dedupe.similarity_cutoff";
 
 fn set(log: &mut Log, layer: Layer, value: f64) {
-    log.record(Change {
-        key: CUTOFF,
-        layer,
-        value: Some(value),
-        by: "test",
-        why: "test",
-        evidence: None,
-        at: "t",
-    })
+    log.record(
+        Change {
+            key: CUTOFF,
+            layer,
+            value: Some(value),
+            by: "test",
+            why: "test",
+            evidence: None,
+        },
+        "t",
+    )
     .unwrap();
 }
 

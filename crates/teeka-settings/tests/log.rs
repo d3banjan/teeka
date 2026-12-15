@@ -1,6 +1,7 @@
 use teeka_settings::{Change, Layer, Log};
 
 const CUTOFF: &str = "dedupe.similarity_cutoff";
+const AT: &str = "2026-12-15T13:40:00+01:00";
 
 fn change(layer: Layer, value: Option<f64>, why: &'static str) -> Change<'static> {
     Change {
@@ -10,7 +11,6 @@ fn change(layer: Layer, value: Option<f64>, why: &'static str) -> Change<'static
         by: "test",
         why,
         evidence: None,
-        at: "2026-12-15T13:40:00+01:00",
     }
 }
 
@@ -27,12 +27,12 @@ fn recorded_lines_parse_back_with_the_previous_value() {
     let mut text = String::new();
     let mut tuned = change(Layer::Tuned, Some(0.41), "refit on 212 labelled cases");
     tuned.evidence = Some("events-decisions.jsonl@blake3:ab12");
-    text += &log.record(tuned).unwrap();
+    text += &log.record(tuned, AT).unwrap();
     text += &log
-        .record(change(Layer::User, Some(0.45), "too many false merges"))
+        .record(change(Layer::User, Some(0.45), "too many false merges"), AT)
         .unwrap();
     text += &log
-        .record(change(Layer::User, Some(0.5), "still too many"))
+        .record(change(Layer::User, Some(0.5), "still too many"), AT)
         .unwrap();
     assert_eq!(text.lines().count(), 3);
     assert!(text.ends_with('\n'));
@@ -54,12 +54,12 @@ fn recorded_lines_parse_back_with_the_previous_value() {
 #[test]
 fn unset_clears_only_its_layer() {
     let mut log = Log::parse("").unwrap();
-    log.record(change(Layer::Tuned, Some(0.41), "refit"))
+    log.record(change(Layer::Tuned, Some(0.41), "refit"), AT)
         .unwrap();
-    log.record(change(Layer::User, Some(0.45), "override"))
+    log.record(change(Layer::User, Some(0.45), "override"), AT)
         .unwrap();
     let line = log
-        .record(change(Layer::User, None, "tuned is fine"))
+        .record(change(Layer::User, None, "tuned is fine"), AT)
         .unwrap();
     assert!(line.contains(r#""value":null"#), "{line}");
     assert_eq!(log.current(CUTOFF, Layer::User), None);
@@ -71,17 +71,21 @@ fn record_refuses_bad_changes() {
     let mut log = Log::parse("").unwrap();
     let mut unknown = change(Layer::User, Some(0.5), "x");
     unknown.key = "dedupe.nope";
-    assert!(log.record(unknown).unwrap_err().contains("unknown setting"));
-    assert!(log.record(change(Layer::User, Some(2.0), "x")).is_err());
+    assert!(
+        log.record(unknown, AT)
+            .unwrap_err()
+            .contains("unknown setting")
+    );
+    assert!(log.record(change(Layer::User, Some(2.0), "x"), AT).is_err());
     let no_reason = log
-        .record(change(Layer::User, Some(0.5), "  "))
+        .record(change(Layer::User, Some(0.5), "  "), AT)
         .unwrap_err();
     assert!(no_reason.contains("reason"), "{no_reason}");
-    let nothing = log.record(change(Layer::User, None, "x")).unwrap_err();
+    let nothing = log.record(change(Layer::User, None, "x"), AT).unwrap_err();
     assert!(nothing.contains("not set"), "{nothing}");
-    log.record(change(Layer::User, Some(0.5), "x")).unwrap();
+    log.record(change(Layer::User, Some(0.5), "x"), AT).unwrap();
     let same = log
-        .record(change(Layer::User, Some(0.5), "again"))
+        .record(change(Layer::User, Some(0.5), "again"), AT)
         .unwrap_err();
     assert!(same.contains("already"), "{same}");
     // Nothing refused was kept.
@@ -159,7 +163,7 @@ fn lines_for_keys_or_layers_this_build_does_not_know_are_skipped_not_fatal() {
 
     // A change can still be recorded on top of them.
     let mut log = log;
-    log.record(change(Layer::User, Some(0.5), "after the newer lines"))
+    log.record(change(Layer::User, Some(0.5), "after the newer lines"), AT)
         .unwrap();
 }
 
@@ -171,8 +175,8 @@ fn a_stored_value_outside_today_s_range_is_read_not_refused() {
     let mut log = Log::parse(&format!("{wide}\n")).unwrap();
     assert_eq!(log.current(CUTOFF, Layer::User), Some(7.0));
     // It can be replaced by a value inside the range.
-    log.record(change(Layer::User, Some(0.5), "back in range"))
+    log.record(change(Layer::User, Some(0.5), "back in range"), AT)
         .unwrap();
     // Recording still checks the range.
-    assert!(log.record(change(Layer::User, Some(8.0), "x")).is_err());
+    assert!(log.record(change(Layer::User, Some(8.0), "x"), AT).is_err());
 }
