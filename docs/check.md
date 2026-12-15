@@ -1,0 +1,124 @@
+# teeka check
+
+`teeka check` reads every approved note (`.md`, `.markdown` or `.mdx`) in
+the workspace and checks each citation in it. Notes that came in with
+`teeka import` are also checked against their source repository, as it was at the
+import commit. The check is read-only and deterministic: it knows files,
+lines, commits, links and quoted blocks, and no programming language. Code
+is cited by path, line and commit, never by symbol.
+
+## What counts as a citation
+
+Notes are read with a Markdown parser, so nothing inside code blocks or
+inline code is taken for a link, and nothing in YAML front matter is read.
+
+| Written as | Read as |
+| --- | --- |
+| `[text](path.md)`, `![img](a.png)` | a link |
+| `[text](../src/a.py#L12)`, `#L12-L14` | a link with lines |
+| `[text](/docs/a.md)` | a link from the root (the workspace's, or the source's), `..` resolved |
+| `[[name]]`, `[[folder/name\|alias]]` | a wikilink: a note of that base name anywhere, any case |
+| inline code that is wholly a path: `src/a.py`, `src/a.py:12`, `src/a.py:12-20`, `src/a.py:12:5`, `results/` | a cited file or folder, with lines |
+| inline code that is wholly 7–40 lower-case hex with a digit and a letter: `3f1c2ab` | a commit |
+| a word in prose that is a path with an extension: `see src/a.py:12` | a guessed citation |
+| a word in prose that is a commit hash, on a line with the word "commit", "commits" or "committed" | a guessed commit |
+| a fenced block within 3 lines of cited files | a quote, if it shares a line with one of them |
+
+A path in inline code needs one of the extensions `md`, `lean`, `py`, `rs`,
+`json`, `yaml`, `yml`, `toml`, `sh`, `ts`, `js`, `tsv`, `csv`, `txt`,
+`ipynb`, `tex`, `bib`, or a trailing `/`. Links with a URI scheme (`https:`,
+`mailto:`, `tel:`, `data:`, `doi:`...), links starting `//` and anchors in
+the same note are not checked; a `file:` link is an absolute path. Link
+targets are percent-decoded, and `?query` is dropped. A wikilink whose name
+holds `[`, `]` or `^` is text. A prose word is taken without the punctuation
+around it; a word holding `://` is a URL and is skipped, but a URL written
+without its scheme (`github.com/u/r/a.md`) reads as a path and is reported
+missing. Text that an escape splits (`gone\_file.md`) is read whole. A bare
+name guessed from prose (`Node.js`) counts only if some file has, or once
+had, that name: a guess that names nothing is not reported.
+
+## How a path is resolved
+
+1. Relative to the note, in the workspace.
+2. For an imported note: relative to the note's place in the source, then
+   from the source's root, at the import commit. A path inside a submodule
+   is not followed. A symlink counts as found; its lines and quotes are not
+   checked (git holds only the path it points to).
+3. A bare file name or partial path in inline code or prose
+   (`geometry.py`, `shapes/circle.py`) is found as the end of a path, in
+   the source and then in the workspace. If several files end that way, it
+   counts as found and its lines are not checked.
+4. Not at the import commit but in the source's working tree: a warning,
+   "added to the source after import" if a later commit has it, else "not
+   in the source's history" (ignored or untracked).
+5. Not found, but a path in the source's history ends that way: missing,
+   "in the source's history, not at the import commit" (deleted or moved
+   before the import). This holds for bare names in prose too.
+
+An import counts once its `SOURCE.md` is approved, with the plan and the
+commit `SOURCE.md` records (`` at commit `3f1c2ab`, plan `i3` ``). A plan
+made later and never applied changes nothing, even one that cannot be
+read; a plan that cannot be read stops the check (exit 2) only when a
+`SOURCE.md` names it, or names no plan; so does a plan that `SOURCE.md`
+rests on and is gone. A `SOURCE.md` that an approved import copied from
+its source is a note, not an import record. A note belongs to the
+import that copied it (the deepest, if two did); a note added later, by
+`teeka propose`, is checked against the workspace only.
+
+## What it reports
+
+```text
+$ teeka check
+r/plan.md:2: missing: gone.md
+r/plan.md:5: line out of range: src/a.py:40-42 (src/a.py has 12 lines)
+r/plan.md:7: warning: unknown commit: abc1234def (not in the source's history)
+r/plan.md:9: warning: changed since import: src/a.py (src/a.py differs
+from the import commit)
+r/plan.md:12: warning: drifted quote: src/a.py (1 of 2 lines found in src/a.py)
+```
+
+(`r/` is the import's folder; long lines are wrapped here, not in the
+output.)
+
+| Problem | Meaning | Breaks |
+| --- | --- | --- |
+| missing | no such file, folder or note | yes |
+| absolute path | names one machine's files (`/home/...`, `~/...`, `file:`), or a root link that is not there | yes |
+| outside workspace | a relative link climbs above the workspace | yes |
+| line out of range | past the end of the file (`:0` names the whole file) | yes |
+| unknown commit | the source's history has no such commit, and no submodule was ever pinned at it | no, a warning |
+| drifted quote | the block shares some lines with the file, not all | no, a warning |
+| changed since import | the cited source file differs at the source's HEAD (renamed counts) | no, a warning |
+| added to the source after import | the file is in the source's working tree, committed after the import commit | no, a warning |
+| not in the source's history | the file is only in the source's working tree, never committed | no, a warning |
+
+A quote is checked line by line, ignoring indentation, blank lines and
+lines with an elision (`...` or `…`). A block that shares no line with any
+file cited above it (a command, an output) is not a quote. Every line
+counts, so a block that shares only a trivial line (`pass`, `}`) with a file
+cited just above it is read as a quote and drifts.
+
+Unknown commits and drifted quotes are warnings: a hash that is not a
+commit (a session ID, a checksum) and a block a plan prescribes look the
+same to a deterministic check, and on a real notes repo most such flags were
+false alarms.
+
+The exit code is 1 when any citation breaks, 0 when there are only warnings
+or nothing to report, and 2 when the check could not run. A source that
+cannot be read here (moved, or not a git repository) is named on stderr;
+citations into it that the workspace cannot answer are not checked.
+
+```mermaid
+flowchart LR
+    N[approved note] --> P[Markdown parser]
+    P --> C[links, wikilinks, paths,<br/>commits, fenced quotes]
+    C --> W{in workspace?}
+    W -- yes --> OK[line and quote check]
+    W -- no --> S{imported note?}
+    S -- yes --> G[source tree at import commit]
+    G -- found --> OK
+    G -- differs at HEAD --> CH[warning: changed]
+    G -- working tree only --> U[warning: added later,<br/>or not in history]
+    G -- not found --> M[missing]
+    S -- no --> M
+```

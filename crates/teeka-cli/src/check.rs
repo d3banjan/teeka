@@ -1,8 +1,24 @@
 //! `teeka check`: every citation in the approved notes, checked against
 //! the workspace and, for imported notes, against the source repository
-//! at the commit they were imported from.
+//! at the commit they were imported from. Read-only and deterministic: it
+//! knows files, lines, commits, links and quoted blocks, and no language.
+//!
+//! Notes are read with a Markdown parser. A citation is a link or image,
+//! a wikilink, inline code that is wholly a path (with optional lines) or
+//! a commit hash, a fenced block that quotes a file cited just above it,
+//! or a path or commit named in prose (a guess: a bare name no file has is
+//! not reported).
 
-use std::path::Path;
+use crate::import::{self, Action, Plan};
+use pulldown_cmark::{
+    CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd, TextMergeWithOffset,
+};
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
+use std::rc::Rc;
+use teeka_store::{Channel, Store};
 
 /// What is wrong with a reference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,8 +97,1114 @@ pub struct Report {
     pub unchecked: Vec<String>,
 }
 
-/// Checks every citation in the workspace's approved notes.
+/// File name endings that make inline code a file citation. A folder is
+/// cited with a trailing `/`.
+const EXTENSIONS: &[&str] = &[
+    "md", "lean", "py", "rs", "json", "yaml", "yml", "toml", "sh", "ts", "js", "tsv", "csv", "txt",
+    "ipynb", "tex", "bib",
+];
+
+/// How many lines above a fenced block a file citation may sit for the
+/// block to count as quoting it.
+const QUOTE_WINDOW: usize = 3;
+
+/// A file's text, as far as the checks need it.
+struct Text {
+    count: usize,
+    /// Its lines, trimmed.
+    lines: HashSet<String>,
+}
+
+impl Text {
+    fn new(text: &str) -> Text {
+        Text {
+            count: text.lines().count(),
+            lines: text.lines().map(|l| l.trim().to_string()).collect(),
+        }
+    }
+}
+
+/// `git cat-file --batch`, kept running: one process for every file read.
+struct Blobs {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl Blobs {
+    fn open(root: &Path) -> Option<Blobs> {
+        let mut child = import::git_command(root)
+            .args(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let stdin = child.stdin.take()?;
+        let stdout = BufReader::new(child.stdout.take()?);
+        Some(Blobs {
+            child,
+            stdin,
+            stdout,
+        })
+    }
+
+    /// The blob `rev:path`; `None` if it is missing, not a blob or not
+    /// UTF-8.
+    fn read(&mut self, rev: &str, path: &str) -> Option<String> {
+        // One request per line: a newline in the path would split it.
+        if path.contains('\n') {
+            return None;
+        }
+        writeln!(self.stdin, "{rev}:{path}").ok()?;
+        self.stdin.flush().ok()?;
+        let mut header = String::new();
+        self.stdout.read_line(&mut header).ok()?;
+        let mut parts = header.split_whitespace();
+        let (_, kind, size) = (parts.next()?, parts.next()?, parts.next());
+        let size: usize = size?.parse().ok()?;
+        let mut body = vec![0; size + 1];
+        self.stdout.read_exact(&mut body).ok()?;
+        body.pop();
+        (kind == "blob").then(|| String::from_utf8(body).ok())?
+    }
+}
+
+impl Drop for Blobs {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// An import's source repository, as at the import commit.
+struct Source {
+    root: PathBuf,
+    commit: String,
+    /// Files at the import commit.
+    files: Files,
+    /// Submodule paths at the import commit: citations into them are not
+    /// followed.
+    submodules: Vec<String>,
+    /// Files that differ between the import commit and the source's HEAD
+    /// (a renamed file counts as deleted).
+    changed: HashSet<String>,
+    /// Every commit the source knows, and every commit a submodule was
+    /// ever pinned at, sorted.
+    commits: Vec<String>,
+    /// Every path the source's history has had.
+    ever: HashSet<String>,
+    /// Symlinks at the import commit: git holds their target's path, not
+    /// its text, so their lines and quotes are not checked.
+    links: HashSet<String>,
+    blobs: Blobs,
+    texts: HashMap<String, Option<Rc<Text>>>,
+}
+
+impl Source {
+    fn open(plan: &Plan, commit: &str) -> Result<Source, String> {
+        let dir = &plan.source.root;
+        let tree = import::git(dir, &["ls-tree", "-r", "-z", "--full-tree", commit])?;
+        let mut files = Vec::new();
+        let mut submodules = Vec::new();
+        let mut links = HashSet::new();
+        let mut pins = Vec::new();
+        for entry in tree.split_terminator('\0') {
+            let (meta, path) = entry
+                .split_once('\t')
+                .ok_or_else(|| format!("git ls-tree printed {entry:?}"))?;
+            if meta.starts_with("160000") {
+                // "160000 commit <sha>": a pin, like the ones in history.
+                pins.extend(meta.split_whitespace().nth(2).map(String::from));
+                submodules.push(path.to_string());
+            } else {
+                if meta.starts_with("120000") {
+                    links.insert(path.to_string());
+                }
+                files.push(path.to_string());
+            }
+        }
+        let changed = import::git(
+            dir,
+            &["diff", "--name-only", "--no-renames", "-z", commit, "HEAD"],
+        )?
+        .split_terminator('\0')
+        .map(String::from)
+        .collect();
+        // The import commit's own history too: a rewrite can drop it from
+        // every branch while its objects stay.
+        let mut commits: Vec<String> = import::git(dir, &["rev-list", "--all", commit])?
+            .lines()
+            .map(String::from)
+            .collect();
+        // One pass over the history: raw entries, each
+        // ":<old mode> <new mode> <old> <new> <status>" then its path.
+        let raw = import::git(
+            dir,
+            &[
+                "log",
+                "--all",
+                "--format=",
+                "--raw",
+                "--no-abbrev",
+                "--no-renames",
+                "-z",
+            ],
+        )?;
+        let mut ever = HashSet::new();
+        let mut fields = raw.split('\0').map(|f| f.trim_start_matches('\n'));
+        while let Some(meta) = fields.next() {
+            let Some(meta) = meta.strip_prefix(':') else {
+                continue;
+            };
+            if let [old_mode, new_mode, old, new, ..] =
+                meta.split_whitespace().collect::<Vec<_>>()[..]
+            {
+                for (mode, sha) in [(old_mode, old), (new_mode, new)] {
+                    if mode == "160000" {
+                        pins.push(sha.to_string());
+                    }
+                }
+            }
+            if let Some(path) = fields.next().filter(|p| !p.is_empty()) {
+                ever.insert(path.to_string());
+            }
+        }
+        commits.extend(pins);
+        commits.sort();
+        commits.dedup();
+        let blobs = Blobs::open(dir).ok_or("could not run git cat-file")?;
+        Ok(Source {
+            root: dir.clone(),
+            commit: commit.to_string(),
+            files: Files::new(files),
+            submodules,
+            changed,
+            commits,
+            ever,
+            links,
+            blobs,
+            texts: HashMap::new(),
+        })
+    }
+
+    fn text(&mut self, path: &str) -> Option<Rc<Text>> {
+        if self.links.contains(path) {
+            return None;
+        }
+        if let Some(t) = self.texts.get(path) {
+            return t.clone();
+        }
+        let t = self
+            .blobs
+            .read(&self.commit, path)
+            .map(|s| Rc::new(Text::new(&s)));
+        self.texts.insert(path.to_string(), t.clone());
+        t
+    }
+
+    /// Whether `prefix` (lower-case hex) starts a commit the source knows.
+    fn knows(&self, prefix: &str) -> bool {
+        let at = self.commits.partition_point(|c| c.as_str() < prefix);
+        self.commits.get(at).is_some_and(|c| c.starts_with(prefix))
+    }
+
+    fn in_submodule(&self, path: &str) -> bool {
+        self.submodules
+            .iter()
+            .any(|m| path == m || path.starts_with(&format!("{m}/")))
+    }
+}
+
+/// An imported folder: the notes it copied, and its source, if it can be
+/// read here.
+struct Import {
+    into: String,
+    /// Copied notes, relative to the workspace (in Unicode NFC, as teeka
+    /// names them), to their paths in the source (as git spells them). A
+    /// note added later (by propose) is the workspace's, not the import's.
+    copies: HashMap<String, String>,
+    source: Option<Source>,
+}
+
+impl Import {
+    fn holds(&self, note: &str) -> bool {
+        self.copies.contains_key(note)
+    }
+
+    fn source_note(&self) -> String {
+        format!("{}/SOURCE.md", self.into)
+    }
+}
+
+/// Where a citation leads.
+#[derive(Clone, Debug)]
+enum Target {
+    /// A workspace file (or folder).
+    Workspace(String),
+    /// A file (or folder) in the note's source, at the import commit.
+    Source(String),
+    /// In the source's working tree and never in its history.
+    Untracked(String),
+    /// In the source's working tree and committed after the import.
+    Later(String),
+    /// A bare file name that more than one file has: found, but which one
+    /// is not known, so its lines are not checked.
+    Ambiguous,
+    /// Inside a submodule of the source: not followed.
+    Submodule,
+    /// Not found, in a source that cannot be read here: not checked.
+    Unchecked,
+    /// Not at the import commit, but a path in the source's history ends
+    /// that way: deleted or moved before the import.
+    Gone,
+    Missing,
+    Outside,
+}
+
+/// The commit an approved `SOURCE.md` records ("at commit `<hash>`"),
+/// and the plan applied ("plan `i3`"), if it says.
+fn recorded(source_note: &str) -> Option<(String, Option<String>)> {
+    let (_, rest) = source_note.split_once(" at commit `")?;
+    let (commit, rest) = rest.split_once('`')?;
+    let plan = rest
+        .lines()
+        .next()
+        .and_then(|l| l.split_once(", plan `"))
+        .and_then(|(_, p)| p.split_once('`'))
+        .map(|(p, _)| p.to_string());
+    Some((commit.to_string(), plan))
+}
+
+/// The files `teeka check` reads as notes.
+const NOTE_EXTENSIONS: [&str; 3] = [".md", ".markdown", ".mdx"];
+
+/// `teeka check`: every citation in every approved Markdown note.
 pub fn check(workspace: &Path) -> Result<Report, String> {
-    let _ = workspace;
-    Err("teeka check is not implemented yet".into())
+    let store = Store::open(workspace).map_err(|e| e.to_string())?;
+    let tracked = store.tracked().map_err(|e| e.to_string())?;
+    let ws = Files::new(tracked.iter().cloned());
+    let render = |path: &str| -> Result<String, String> {
+        Ok(store
+            .render(path, Channel::Main)
+            .map_err(|e| format!("{path}: {e}"))?
+            .text())
+    };
+    // An import counts once its SOURCE.md is approved; the plan behind it
+    // is the one SOURCE.md names, at the commit it records.
+    let mut plans = Vec::new();
+    let mut broken = Vec::new();
+    for (id, plan) in import::plans(workspace)? {
+        match plan {
+            Ok(plan) => plans.push(plan),
+            Err(e) => broken.push((id.to_string(), e)),
+        }
+    }
+    // A plan that cannot be read matters only if an import rests on it:
+    // one its SOURCE.md names, or any, for a SOURCE.md that names none. A
+    // plan an import rests on that is gone stops the check too, rather
+    // than read its notes as the workspace's.
+    // A SOURCE.md that an approved import copied from its source is a
+    // note, not a record. Records are read shallowest first, so the import
+    // that copied a nested one is known before it is reached.
+    let mut sources: Vec<&String> = tracked
+        .iter()
+        .filter(|p| *p == "SOURCE.md" || p.ends_with("/SOURCE.md"))
+        .collect();
+    sources.sort_by_key(|p| p.matches('/').count());
+    let mut copied: HashSet<String> = HashSet::new();
+    for note in sources {
+        if copied.contains(note) {
+            continue;
+        }
+        let Some((commit, applied)) = recorded(&render(note)?) else {
+            continue;
+        };
+        if let Some((_, e)) = broken
+            .iter()
+            .find(|(id, _)| applied.as_ref().is_none_or(|a| a == id))
+        {
+            return Err(format!("{note} rests on a plan that cannot be read: {e}"));
+        }
+        let into = note
+            .strip_suffix("SOURCE.md")
+            .unwrap_or("")
+            .trim_end_matches('/');
+        let Some(plan) = plans.iter().rev().find(|p| {
+            p.into.to_string_lossy().trim_end_matches('/') == into
+                && p.source.commit.as_deref() == Some(commit.as_str())
+                && applied.as_ref().is_none_or(|id| p.id.to_string() == *id)
+        }) else {
+            let which = applied.map_or_else(|| "its plan".to_string(), |id| format!("plan {id}"));
+            return Err(format!(
+                "{note} names {which}, which is not in .teeka/imports"
+            ));
+        };
+        copied.extend(
+            plan.rows
+                .iter()
+                .filter(|r| r.action == Action::Copy)
+                .map(|r| {
+                    let rel = r.path.to_string_lossy();
+                    teeka_store::canonical(&if into.is_empty() {
+                        rel.to_string()
+                    } else {
+                        format!("{into}/{rel}")
+                    })
+                }),
+        );
+    }
+    let mut imports: Vec<Import> = Vec::new();
+    let mut unchecked = Vec::new();
+    for plan in plans.iter().rev() {
+        let into = plan
+            .into
+            .to_string_lossy()
+            .trim_end_matches('/')
+            .to_string();
+        if imports.iter().any(|i| i.into == into) {
+            continue;
+        }
+        let note = format!("{into}/SOURCE.md");
+        if !ws.files.contains(&note) {
+            continue;
+        }
+        let Some((commit, applied)) = recorded(&render(&note)?) else {
+            continue;
+        };
+        // The plan SOURCE.md names; without one, the latest for this
+        // folder at that commit.
+        let Some(plan) = plans.iter().rev().find(|p| {
+            p.into == plan.into
+                && p.source.commit.as_deref() == Some(commit.as_str())
+                && applied.as_ref().is_none_or(|id| p.id.to_string() == *id)
+        }) else {
+            continue;
+        };
+        let source = match Source::open(plan, &commit) {
+            Ok(s) => Some(s),
+            Err(_) => {
+                unchecked.push(plan.source.root.display().to_string());
+                None
+            }
+        };
+        let copies = plan
+            .rows
+            .iter()
+            .filter(|r| r.action == Action::Copy)
+            .map(|r| {
+                let rel = r.path.to_string_lossy().to_string();
+                (teeka_store::canonical(&format!("{into}/{rel}")), rel)
+            })
+            .collect();
+        imports.push(Import {
+            into,
+            copies,
+            source,
+        });
+    }
+    // The deepest folder first: a note copied by two imports (a later
+    // one into a subfolder) belongs to the nearest.
+    imports.sort_by_key(|i| std::cmp::Reverse(i.into.len()));
+    let mut checker = Checker {
+        store: &store,
+        ws,
+        texts: HashMap::new(),
+    };
+    let mut findings = Vec::new();
+    let notes = tracked
+        .iter()
+        .filter(|p| NOTE_EXTENSIONS.iter().any(|e| p.ends_with(e)));
+    for note in notes {
+        if imports.iter().any(|i| *note == i.source_note()) {
+            continue;
+        }
+        let text = render(note)?;
+        let import = imports.iter_mut().find(|i| i.holds(note));
+        findings.extend(checker.note(note, &text, import));
+    }
+    findings.sort_by(|a, b| (&a.note, a.line).cmp(&(&b.note, b.line)));
+    unchecked.sort();
+    unchecked.dedup();
+    Ok(Report {
+        findings,
+        unchecked,
+    })
+}
+
+/// A set of file paths, with their folders and base names.
+struct Files {
+    files: HashSet<String>,
+    dirs: HashSet<String>,
+    /// Base name to the paths that have it, sorted.
+    names: HashMap<String, Vec<String>>,
+    /// Base name to the folders that have it, sorted.
+    dir_names: HashMap<String, Vec<String>>,
+    /// Lower-case base names without a note extension, for wikilinks.
+    wiki: HashSet<String>,
+}
+
+impl Files {
+    fn new(paths: impl IntoIterator<Item = String>) -> Files {
+        let mut f = Files {
+            files: HashSet::new(),
+            dirs: HashSet::new(),
+            names: HashMap::new(),
+            dir_names: HashMap::new(),
+            wiki: HashSet::new(),
+        };
+        for p in paths {
+            let mut d = p.as_str();
+            while let Some((parent, _)) = d.rsplit_once('/') {
+                if f.dirs.insert(parent.to_string()) {
+                    let dirs = f.dir_names.entry(base(parent).to_string());
+                    dirs.or_default().push(parent.to_string());
+                }
+                d = parent;
+            }
+            let name = base(&p);
+            f.wiki.insert(wiki_name(name));
+            f.names.entry(name.to_string()).or_default().push(p.clone());
+            f.files.insert(p);
+        }
+        for paths in f.names.values_mut().chain(f.dir_names.values_mut()) {
+            paths.sort();
+        }
+        f
+    }
+
+    /// A file or folder; `""` is the root.
+    fn has(&self, p: &str) -> bool {
+        p.is_empty() || self.files.contains(p) || self.dirs.contains(p)
+    }
+
+    /// The files and folders that end in `path` (a bare name, or a
+    /// partial path such as `shapes/circle.py`), sorted.
+    fn ending(&self, path: &str) -> Vec<&String> {
+        let tail = format!("/{path}");
+        let name = base(path);
+        [&self.names, &self.dir_names]
+            .into_iter()
+            .filter_map(|m| m.get(name))
+            .flatten()
+            .filter(|f| *f == path || f.ends_with(&tail))
+            .collect()
+    }
+}
+
+fn base(p: &str) -> &str {
+    p.rsplit('/').next().unwrap_or(p)
+}
+
+/// A wikilink's name as matched: its base name, lower case, without `.md`.
+fn wiki_name(name: &str) -> String {
+    let name = teeka_store::canonical(base(name.trim().trim_end_matches('\\'))).to_lowercase();
+    NOTE_EXTENSIONS
+        .iter()
+        .find_map(|e| name.strip_suffix(e))
+        .unwrap_or(&name)
+        .to_string()
+}
+
+/// `rel` joined onto the folder `dir`, with `.` and `..` resolved; `None`
+/// if it climbs above the top.
+fn join(dir: &str, rel: &str) -> Option<String> {
+    let mut parts: Vec<&str> = dir.split('/').filter(|p| !p.is_empty()).collect();
+    for part in rel.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            p => parts.push(p),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+fn parent(p: &str) -> &str {
+    p.rsplit_once('/').map_or("", |(d, _)| d)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// A Markdown link or image.
+    Link,
+    /// Inline code that is a path.
+    Code,
+    /// A path-shaped word in prose: a guess, so a bare name that no file
+    /// has is not reported.
+    Prose,
+}
+
+/// A cited path, as it is to be resolved.
+struct Cite {
+    /// The path, decoded, without lines or fragment.
+    path: String,
+    /// The last line it names.
+    line: Option<usize>,
+    /// Whether it is from the root (`/docs/a.md` in a link).
+    rooted: bool,
+}
+
+struct Checker<'a> {
+    store: &'a Store,
+    ws: Files,
+    texts: HashMap<String, Option<Rc<Text>>>,
+}
+
+impl Checker<'_> {
+    fn ws_text(&mut self, path: &str) -> Option<Rc<Text>> {
+        if let Some(t) = self.texts.get(path) {
+            return t.clone();
+        }
+        let t = self
+            .store
+            .render(path, Channel::Main)
+            .ok()
+            .map(|r| Rc::new(Text::new(&r.text())));
+        self.texts.insert(path.to_string(), t.clone());
+        t
+    }
+
+    fn text(&mut self, target: &Target, import: &mut Option<&mut Import>) -> Option<Rc<Text>> {
+        match target {
+            Target::Workspace(p) if self.ws.files.contains(p) => self.ws_text(p),
+            Target::Source(p) => import.as_deref_mut()?.source.as_mut()?.text(p),
+            _ => None,
+        }
+    }
+
+    fn resolve(&self, note: &str, cite: &Cite, kind: Kind, import: Option<&Import>) -> Target {
+        let source = import.and_then(|i| i.source.as_ref());
+        let here = if cite.rooted {
+            join("", &cite.path)
+        } else {
+            join(parent(note), &cite.path)
+        };
+        let Some(here) = here else {
+            return Target::Outside;
+        };
+        // The workspace names files in Unicode NFC; the source keeps git's
+        // spelling, so only workspace lookups are normalised.
+        let here = teeka_store::canonical(&here);
+        if self.ws.has(&here) {
+            return Target::Workspace(here);
+        }
+        if let (Some(i), Some(s)) = (import, source) {
+            let rel = i.copies.get(note).map_or("", String::as_str);
+            let tries = if cite.rooted {
+                vec![join("", &cite.path)]
+            } else {
+                vec![join(parent(rel), &cite.path), join("", &cite.path)]
+            };
+            let tries: Vec<String> = tries.into_iter().flatten().collect();
+            for cand in &tries {
+                if s.in_submodule(cand) {
+                    return Target::Submodule;
+                }
+                if s.files.has(cand) {
+                    return Target::Source(cand.clone());
+                }
+            }
+            if kind != Kind::Link {
+                match s.files.ending(&cite.path)[..] {
+                    [one] => return Target::Source(one.clone()),
+                    [] => {}
+                    _ => return Target::Ambiguous,
+                }
+            }
+            for cand in &tries {
+                if !cand.is_empty() && s.root.join(cand).exists() {
+                    return if s.ever.contains(cand) {
+                        Target::Later(cand.clone())
+                    } else {
+                        Target::Untracked(cand.clone())
+                    };
+                }
+            }
+        }
+        let tail = format!("/{}", cite.path);
+        let gone =
+            source.is_some_and(|s| s.ever.iter().any(|p| *p == cite.path || p.ends_with(&tail)));
+        if kind != Kind::Link {
+            match self.ws.ending(&teeka_store::canonical(&cite.path))[..] {
+                [one] => return Target::Workspace(one.clone()),
+                [] if kind == Kind::Prose && !cite.path.contains('/') && !gone => {
+                    return Target::Unchecked;
+                }
+                [] => {}
+                _ => return Target::Ambiguous,
+            }
+        }
+        if import.is_some() && source.is_none() {
+            return Target::Unchecked;
+        }
+        if gone {
+            return Target::Gone;
+        }
+        Target::Missing
+    }
+
+    fn note(&mut self, note: &str, text: &str, mut import: Option<&mut Import>) -> Vec<Finding> {
+        let starts: Vec<usize> = std::iter::once(0)
+            .chain(text.match_indices('\n').map(|(i, _)| i + 1))
+            .collect();
+        let line_of = |at: usize| starts.partition_point(|&s| s <= at);
+        let mut out = Vec::new();
+        // Files cited in the last few lines, for the fenced blocks below.
+        let mut recent: Vec<(usize, Target)> = Vec::new();
+        let mut block: Option<(usize, bool, String)> = None;
+        let mut in_link = 0usize;
+        let mut in_meta = false;
+        let options = Options::ENABLE_WIKILINKS
+            | Options::ENABLE_TABLES
+            | Options::ENABLE_FOOTNOTES
+            | Options::ENABLE_STRIKETHROUGH
+            | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
+        // Merged, so a path split by an escape (`a\\_b.md`) reads whole.
+        let events = TextMergeWithOffset::new(Parser::new_ext(text, options).into_offset_iter());
+        for (event, range) in events {
+            let n = line_of(range.start);
+            let finding = |problem, reference: &str, detail: String| Finding {
+                note: note.to_string(),
+                line: n,
+                problem,
+                reference: reference.to_string(),
+                detail,
+            };
+            match event {
+                Event::Start(Tag::Link {
+                    link_type,
+                    dest_url,
+                    ..
+                })
+                | Event::Start(Tag::Image {
+                    link_type,
+                    dest_url,
+                    ..
+                }) => {
+                    in_link += 1;
+                    match link_type {
+                        LinkType::Autolink | LinkType::Email => {}
+                        LinkType::WikiLink { .. } => {
+                            let name = wiki_name(dest_url.split('#').next().unwrap_or(""));
+                            let src_has = import
+                                .as_deref()
+                                .and_then(|i| i.source.as_ref())
+                                .is_some_and(|s| s.files.wiki.contains(&name));
+                            let unreadable = import.as_deref().is_some_and(|i| i.source.is_none());
+                            // Note names cannot hold `[`, `]` or `^`: such a
+                            // "wikilink" is text, like `[[1, 2], [3, 4]]`.
+                            let text = dest_url.contains(['[', ']', '^']);
+                            if !name.is_empty()
+                                && !text
+                                && !self.ws.wiki.contains(&name)
+                                && !src_has
+                                && !unreadable
+                            {
+                                out.push(finding(
+                                    Problem::Missing,
+                                    dest_url.trim_end_matches('\\'),
+                                    "no note by that name".into(),
+                                ));
+                            }
+                        }
+                        _ => {
+                            if let Some(cite) = link_cite(&dest_url) {
+                                out.extend(self.cite(
+                                    note,
+                                    &dest_url,
+                                    cite,
+                                    Kind::Link,
+                                    &mut import,
+                                    n,
+                                    &mut recent,
+                                ));
+                            } else if is_absolute(&dest_url) {
+                                out.push(finding(
+                                    Problem::Absolute,
+                                    &dest_url,
+                                    "names one machine's files".into(),
+                                ));
+                            }
+                        }
+                    }
+                }
+                Event::End(TagEnd::Link) | Event::End(TagEnd::Image) => {
+                    in_link = in_link.saturating_sub(1);
+                }
+                Event::Code(code) if in_link == 0 => {
+                    let code = code.trim();
+                    if is_commit(code) {
+                        let known = match import.as_deref() {
+                            Some(Import {
+                                source: Some(s), ..
+                            }) => s.knows(code),
+                            _ => true,
+                        };
+                        if !known {
+                            out.push(finding(
+                                Problem::UnknownCommit,
+                                code,
+                                "not in the source's history".into(),
+                            ));
+                        }
+                    } else if is_absolute(code) && code_cite(code).is_some() {
+                        out.push(finding(
+                            Problem::Absolute,
+                            code,
+                            "names one machine's files".into(),
+                        ));
+                    } else if let Some(cite) = code_cite(code) {
+                        out.extend(self.cite(
+                            note,
+                            code,
+                            cite,
+                            Kind::Code,
+                            &mut import,
+                            n,
+                            &mut recent,
+                        ));
+                    }
+                }
+                Event::Start(Tag::CodeBlock(kind)) => {
+                    // Only a fenced block can be a quote; an indented one is
+                    // an example, read neither as prose nor as a quote.
+                    let fenced = matches!(kind, CodeBlockKind::Fenced(_));
+                    block = Some((n, fenced, String::new()));
+                }
+                Event::Start(Tag::MetadataBlock(_)) => in_meta = true,
+                Event::End(TagEnd::MetadataBlock(_)) => in_meta = false,
+                Event::Text(t) => {
+                    if let Some((_, _, body)) = block.as_mut() {
+                        body.push_str(&t);
+                    } else if in_link == 0 && !in_meta {
+                        let says_commit = says_commit(&text[starts[n - 1]..]);
+                        for word in prose_words(&t) {
+                            if says_commit && is_commit(word) {
+                                if let Some(Import {
+                                    source: Some(s), ..
+                                }) = import.as_deref()
+                                {
+                                    if !s.knows(word) {
+                                        out.push(finding(
+                                            Problem::UnknownCommit,
+                                            word,
+                                            "not in the source's history".into(),
+                                        ));
+                                    }
+                                }
+                            } else if let Some(cite) = prose_cite(word) {
+                                if is_absolute(word) {
+                                    out.push(finding(
+                                        Problem::Absolute,
+                                        word,
+                                        "names one machine's files".into(),
+                                    ));
+                                } else {
+                                    out.extend(self.cite(
+                                        note,
+                                        word,
+                                        cite,
+                                        Kind::Prose,
+                                        &mut import,
+                                        n,
+                                        &mut recent,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                Event::End(TagEnd::CodeBlock) => {
+                    if let Some((start, true, body)) = block.take() {
+                        recent.retain(|(at, _)| start - at <= QUOTE_WINDOW);
+                        let quoted: Vec<Target> = recent.iter().map(|(_, t)| t.clone()).collect();
+                        out.extend(self.quote(note, start, &quoted, &body, &mut import));
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Checks one cited path; remembers it for a quote below.
+    #[allow(clippy::too_many_arguments)]
+    fn cite(
+        &mut self,
+        note: &str,
+        shown: &str,
+        cite: Cite,
+        kind: Kind,
+        import: &mut Option<&mut Import>,
+        n: usize,
+        recent: &mut Vec<(usize, Target)>,
+    ) -> Option<Finding> {
+        let finding = |problem, detail: String| Finding {
+            note: note.to_string(),
+            line: n,
+            problem,
+            reference: shown.to_string(),
+            detail,
+        };
+        let target = self.resolve(note, &cite, kind, import.as_deref());
+        let path = match &target {
+            Target::Missing if cite.rooted => {
+                return Some(finding(
+                    Problem::Absolute,
+                    "not found from the root either".into(),
+                ));
+            }
+            Target::Missing => return Some(finding(Problem::Missing, String::new())),
+            Target::Gone => {
+                return Some(finding(
+                    Problem::Missing,
+                    "in the source's history, not at the import commit".into(),
+                ));
+            }
+            Target::Outside => return Some(finding(Problem::Outside, String::new())),
+            Target::Untracked(p) => {
+                return Some(finding(
+                    Problem::Untracked,
+                    format!("{p} is in the source's working tree only"),
+                ));
+            }
+            Target::Later(p) => {
+                return Some(finding(
+                    Problem::AddedLater,
+                    format!("{p} was committed after the import commit"),
+                ));
+            }
+            Target::Ambiguous | Target::Submodule | Target::Unchecked => return None,
+            Target::Workspace(p) | Target::Source(p) => p.clone(),
+        };
+        recent.push((n, target.clone()));
+        // `:0` names the whole file.
+        if let Some(line) = cite.line.filter(|&l| l > 0) {
+            if let Some(text) = self.text(&target, import) {
+                if line > text.count {
+                    return Some(finding(
+                        Problem::LineOutOfRange,
+                        format!("{path} has {} lines", text.count),
+                    ));
+                }
+            }
+        }
+        if let (
+            Target::Source(p),
+            Some(Import {
+                source: Some(s), ..
+            }),
+        ) = (&target, import.as_deref())
+        {
+            if s.changed.contains(p) {
+                return Some(finding(
+                    Problem::Changed,
+                    format!("{p} differs from the import commit"),
+                ));
+            }
+        }
+        None
+    }
+
+    /// A fenced block quoting one of the files cited just above it, with
+    /// some of its lines but not all. A block that shares no line with any
+    /// of them (a command, an output) is not a quote.
+    fn quote(
+        &mut self,
+        note: &str,
+        start: usize,
+        quoted: &[Target],
+        body: &str,
+        import: &mut Option<&mut Import>,
+    ) -> Option<Finding> {
+        // Elisions ("...", "…") stand for lines left out.
+        let code: Vec<&str> = body
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.contains("...") && !l.contains('…'))
+            .collect();
+        if code.is_empty() {
+            return None;
+        }
+        let mut best: Option<(usize, String)> = None;
+        for target in quoted {
+            let (Target::Workspace(p) | Target::Source(p)) = target else {
+                continue;
+            };
+            let Some(text) = self.text(target, import) else {
+                continue;
+            };
+            let hit = code.iter().filter(|l| text.lines.contains(**l)).count();
+            if best.as_ref().is_none_or(|(h, _)| hit > *h) {
+                best = Some((hit, p.clone()));
+            }
+        }
+        let (hit, path) = best?;
+        (hit > 0 && hit < code.len()).then(|| Finding {
+            note: note.to_string(),
+            line: start,
+            problem: Problem::DriftedQuote,
+            reference: path.clone(),
+            detail: format!("{hit} of {} lines found in {path}", code.len()),
+        })
+    }
+}
+
+/// A path that names one machine's files.
+fn is_absolute(p: &str) -> bool {
+    // `//host/path` is a URL without its scheme, not a path.
+    p.starts_with("file:") || p.starts_with("~/") || (p.starts_with('/') && !p.starts_with("//"))
+}
+
+/// A link's target as a citation: decoded, without `?query` or
+/// `#fragment`, with its lines from `#L12` or `#L12-L14`. `None` for a
+/// URL (any scheme, or none after `//`), an anchor in the same note, or a
+/// `file:` or `~/` path.
+fn link_cite(dest: &str) -> Option<Cite> {
+    if dest.is_empty()
+        || dest.contains("://")
+        || dest.starts_with("//")
+        || dest.starts_with('#')
+        || dest.starts_with("~/")
+        || has_scheme(dest)
+    {
+        return None;
+    }
+    let (rest, fragment) = match dest.split_once('#') {
+        Some((p, f)) => (p, Some(f)),
+        None => (dest, None),
+    };
+    let path = rest.split('?').next().unwrap_or(rest);
+    let path = percent_decode(path);
+    if path.is_empty() {
+        return None;
+    }
+    let line = fragment
+        .and_then(|f| f.strip_prefix('L'))
+        .and_then(|f| f.split_once("-L").map_or(f, |(_, end)| end).parse().ok());
+    let rooted = path.starts_with('/');
+    Some(Cite {
+        path: path.trim_start_matches('/').to_string(),
+        line,
+        rooted,
+    })
+}
+
+/// Whether `dest` starts with a URI scheme (`tel:`, `data:`, `doi:`...):
+/// a letter, then letters, digits, `+`, `-` or `.`, then a colon.
+fn has_scheme(dest: &str) -> bool {
+    let Some((scheme, _)) = dest.split_once(':') else {
+        return false;
+    };
+    scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |j: usize| bytes.get(j).and_then(|b| (*b as char).to_digit(16));
+        if bytes[i] == b'%' {
+            if let (Some(hi), Some(lo)) = (hex(i + 1), hex(i + 2)) {
+                out.push((hi * 16 + lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+}
+
+/// Inline code that is wholly a path, with `:12`, `:12-14`, `:12:5` or
+/// `#L12`: a file with one of [`EXTENSIONS`], or a folder ending in `/`.
+fn code_cite(code: &str) -> Option<Cite> {
+    if code.contains("://") || code.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let (path, line) = split_line(code);
+    let bare = path.trim_start_matches("~/").trim_start_matches('/');
+    if bare.is_empty()
+        || !bare
+            .chars()
+            .all(|c| c.is_alphanumeric() || "._-/@+".contains(c))
+    {
+        return None;
+    }
+    let file = bare
+        .rsplit_once('.')
+        .is_some_and(|(stem, ext)| EXTENSIONS.contains(&ext) && !base(stem).is_empty());
+    if !file && !bare.ends_with('/') {
+        return None;
+    }
+    Some(Cite {
+        path: path.trim_end_matches('/').to_string(),
+        line,
+        rooted: false,
+    })
+}
+
+/// `path:12`, `path:12-14`, `path:12:5` or `path#L12` into the path and
+/// its last line.
+fn split_line(word: &str) -> (&str, Option<usize>) {
+    let (path, spec) = match word.split_once("#L").or_else(|| word.split_once(':')) {
+        Some(x) => x,
+        None => return (word, None),
+    };
+    let spec = spec.split(':').next().unwrap_or(spec);
+    let mut nums = spec
+        .split(['-', '–'])
+        .map(|n| n.trim_start_matches('L').parse::<usize>());
+    match (nums.next(), nums.next()) {
+        (Some(Ok(a)), None) => (path, Some(a)),
+        (Some(Ok(a)), Some(Ok(b))) => (path, Some(a.max(b))),
+        _ => (word, None),
+    }
+}
+
+/// Inline code that is wholly a commit hash: 7 to 40 lower-case hex
+/// digits with at least one digit and one letter.
+fn is_commit(code: &str) -> bool {
+    (7..=40).contains(&code.len())
+        && code
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+        && code.chars().any(|c| c.is_ascii_digit())
+        && code.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+/// Whether the line (up to its end) names a commit: the whole word
+/// "commit", "commits" or "committed".
+fn says_commit(rest: &str) -> bool {
+    let line = rest.split('\n').next().unwrap_or(rest);
+    line.split(|c: char| !c.is_alphabetic())
+        .any(|w| ["commit", "commits", "committed"].contains(&w.to_lowercase().as_str()))
+}
+
+/// The words of a piece of prose, without the punctuation around them.
+/// A word holding `://` is a URL and is left out.
+fn prose_words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(char::is_whitespace)
+        .map(|w| {
+            w.trim_start_matches(['(', '[', '<', '"', '\'', '*', '_'])
+                .trim_end_matches([
+                    ')', ']', '>', '"', '\'', '*', '_', ',', ';', '.', ':', '!', '?',
+                ])
+        })
+        .filter(|w| !w.is_empty() && !w.contains("://"))
+}
+
+/// A word in prose that is a file path with one of [`EXTENSIONS`], and
+/// optional lines. Folders are not guessed at in prose.
+fn prose_cite(word: &str) -> Option<Cite> {
+    let cite = code_cite(word)?;
+    (!word.ends_with('/')).then_some(cite)
 }

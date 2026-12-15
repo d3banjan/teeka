@@ -419,26 +419,40 @@ fn plan_rel(id: ImportId) -> String {
     format!("{IMPORTS}/{id}.tsv")
 }
 
-/// One past the highest plan number in the workspace.
-fn next_id(workspace: &Path) -> Result<ImportId, String> {
+/// The numbers of the plans in the workspace, in order; none if the
+/// workspace is not made yet.
+fn plan_ids(workspace: &Path) -> Result<Vec<u64>, String> {
     let dir = workspace.join(IMPORTS);
     let files = match Root::open(workspace) {
         Ok(files) => files,
-        // A workspace not made yet has no plans.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ImportId(1)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(format!("{}: {e}", workspace.display())),
     };
-    let mut last = 0;
-    for name in files
+    let mut ids: Vec<u64> = files
         .names(IMPORTS)
         .map_err(|e| format!("{}: {e}", dir.display()))?
-    {
-        let n = name
-            .strip_prefix('i')
-            .and_then(|n| n.strip_suffix(".tsv")?.parse().ok());
-        last = last.max(n.unwrap_or(0));
-    }
-    next(ImportId(last), &dir)
+        .iter()
+        .filter_map(|name| name.strip_prefix('i')?.strip_suffix(".tsv")?.parse().ok())
+        .collect();
+    ids.sort();
+    Ok(ids)
+}
+
+/// A plan as read, or the reason it could not be.
+pub(crate) type Read = Result<Plan, String>;
+
+/// Every plan in the workspace, in ID order, each read or not.
+pub(crate) fn plans(workspace: &Path) -> Result<Vec<(ImportId, Read)>, String> {
+    Ok(plan_ids(workspace)?
+        .into_iter()
+        .map(|n| (ImportId(n), read_plan(workspace, ImportId(n))))
+        .collect())
+}
+
+/// One past the highest plan number in the workspace.
+fn next_id(workspace: &Path) -> Result<ImportId, String> {
+    let last = plan_ids(workspace)?.last().copied().unwrap_or(0);
+    next(ImportId(last), &workspace.join(IMPORTS))
 }
 
 /// The ID after `id`; refused past the largest there can be.
@@ -580,19 +594,25 @@ fn resolve(path: &Path) -> Result<PathBuf, String> {
 
 /// Run git in `dir`, never in a repository named by the environment (as
 /// inside a git hook), and without refreshing the source's index.
-fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     git_with_input(dir, args, "")
 }
 
-fn git_with_input(dir: &Path, args: &[&str], input: &str) -> Result<String, String> {
-    use std::io::Write;
-    let mut child = Command::new("git")
-        .arg("-C")
+/// `git -C dir`, ignoring any repository the environment points at.
+pub(crate) fn git_command(dir: &Path) -> Command {
+    let mut git = Command::new("git");
+    git.arg("-C")
         .arg(dir)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
-        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0");
+    git
+}
+
+fn git_with_input(dir: &Path, args: &[&str], input: &str) -> Result<String, String> {
+    use std::io::Write;
+    let mut child = git_command(dir)
         .args(args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -937,7 +957,7 @@ fn source_note(plan: &Plan, commit: &str, in_commit: &[PathBuf]) -> String {
         today(),
         code(&src.root.display().to_string())
     );
-    text += &format!(" at commit `{commit}`.\n");
+    text += &format!(" at commit `{commit}`, plan `{}`.\n", plan.id);
     if !src.modified.is_empty() {
         text += "\nWith uncommitted changes when planned, so not as at that commit:\n\n";
         for m in &src.modified {

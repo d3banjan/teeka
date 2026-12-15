@@ -116,7 +116,7 @@ lists tracked files with uncommitted changes, whose copies are not at
 
 ## SOURCE.md
 
-Added by apply under `into`: the source path and commit, the modified
-files, the date, the `cite` rows, so the copied notes can point at
-what stayed behind, and any copy whose source name is not in Unicode NFC
-(git knows it by the source's spelling).
+Added by apply under `into`: the source path, commit and plan ID (which
+`teeka check` reads), the modified files, the date, the `cite` rows, so the
+copied notes can point at what stayed behind, and any copy whose source
+name is not in Unicode NFC (git knows it by the source's spelling).
