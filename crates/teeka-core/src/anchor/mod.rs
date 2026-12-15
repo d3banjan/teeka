@@ -111,6 +111,7 @@ pub fn anchor(
             start: range.start,
             end: range.end,
         },
+        copies: Some(search::count_copies(&t, &t[range.clone()])),
     })
 }
 

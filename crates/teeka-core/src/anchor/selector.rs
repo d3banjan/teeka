@@ -33,6 +33,9 @@ pub struct TextAnchor {
     pub source: String,
     pub quote: TextQuoteSelector,
     pub position: TextPositionSelector,
+    /// How many separate copies of the quote the snapshot held, counted when
+    /// the anchor was made. `None` for anchors made before this was stored.
+    pub copies: Option<usize>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -48,6 +51,10 @@ struct WireAnchor {
     kind: String,
     source: String,
     selector: Vec<WireSelector>,
+    /// Teeka's own addition to the W3C form; readers that do not know it
+    /// ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    copies: Option<usize>,
 }
 
 impl From<TextAnchor> for WireAnchor {
@@ -59,6 +66,7 @@ impl From<TextAnchor> for WireAnchor {
                 WireSelector::TextQuoteSelector(a.quote),
                 WireSelector::TextPositionSelector(a.position),
             ],
+            copies: a.copies,
         }
     }
 }
@@ -99,6 +107,7 @@ impl TryFrom<WireAnchor> for TextAnchor {
             source: w.source,
             quote,
             position,
+            copies: w.copies,
         })
     }
 }

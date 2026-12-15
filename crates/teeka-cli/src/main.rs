@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! {"quote": "...", "prefix": "...", "suffix": "...",
-//!  "src_start": 10, "src_end": 25, "text": "the new snapshot"}
+//!  "src_start": 10, "src_end": 25, "copies": 1, "text": "the new snapshot"}
 //! ```
 //!
 //! Output line, in the same order, flushed after each case:
@@ -14,6 +14,7 @@
 //! ```
 //!
 //! `start` and `end` are null when the span is orphaned. Offsets are code points.
+//! `copies` (how many separate copies of the quote the source held) is optional.
 
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, Write};
@@ -31,6 +32,9 @@ struct Case {
     suffix: String,
     src_start: usize,
     src_end: usize,
+    /// Copies of the quote in the source snapshot, if the caller knows it.
+    #[serde(default)]
+    copies: Option<usize>,
     text: String,
 }
 
@@ -62,6 +66,7 @@ fn run() -> Result<(), String> {
                 start: c.src_start,
                 end: c.src_end,
             },
+            copies: c.copies,
         };
         let r = reanchor(&a, &c.text, &opts);
         let ans = Answer {
