@@ -210,6 +210,13 @@ pub fn reanchor(anchor: &TextAnchor, new: &str, opts: &Options) -> Resolution {
         return found(pos.clone(), Via::Position);
     }
     match find(&t, &exact, &prefix, &suffix, pos.start, opts) {
+        Some((span, Via::Quote)) if copy_vanished(anchor, &t, &exact, &prefix, &suffix, &span) => {
+            Resolution {
+                span: None,
+                status: Status::Orphaned,
+                via: Via::None,
+            }
+        }
         Some((span, Via::Fuzzy)) => found(
             search::snap_edges(&t, &exact, &prefix, &suffix, span),
             Via::Fuzzy,
@@ -221,6 +228,26 @@ pub fn reanchor(anchor: &TextAnchor, new: &str, opts: &Options) -> Resolution {
             via: Via::None,
         },
     }
+}
+
+/// True when an exact copy of the quote was found with neither stored
+/// context side beside it, and the text now holds fewer copies than the
+/// snapshot did. A copy vanished, so this one may be a different copy: the
+/// span is better orphaned (and flagged) than silently moved onto it.
+fn copy_vanished(
+    anchor: &TextAnchor,
+    t: &[char],
+    exact: &[char],
+    prefix: &[char],
+    suffix: &[char],
+    span: &Range<usize>,
+) -> bool {
+    let Some(before) = anchor.copies else {
+        return false;
+    };
+    let ctx = (!prefix.is_empty() && t[..span.start].ends_with(prefix))
+        || (!suffix.is_empty() && t[span.end..].starts_with(suffix));
+    !ctx && search::count_copies(t, exact) < before
 }
 
 /// How many times `anchor`'s full pattern (prefix, quote and suffix) occurs
