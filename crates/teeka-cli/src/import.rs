@@ -842,7 +842,7 @@ fn shown<'a>(paths: impl ExactSizeIterator<Item = &'a Path>) -> String {
 /// beside each other and the `existing` files: two paths that differ only
 /// in letter case (one file on macOS and Windows) or Unicode form (one on
 /// macOS), or a file where another path needs a folder.
-fn check_clashes(files: &[(String, String)], existing: &[String]) -> Result<(), String> {
+pub(crate) fn check_clashes(files: &[(String, String)], existing: &[String]) -> Result<(), String> {
     let mut seen: HashMap<String, &str> = existing.iter().map(|t| (fold(t), t.as_str())).collect();
     let there: std::collections::HashSet<&str> = existing.iter().map(String::as_str).collect();
     let mut clashes = Vec::new();
