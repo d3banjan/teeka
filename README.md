@@ -1,46 +1,265 @@
 # teeka
 
-Span-anchored memory that cites its sources and flags when they change.
+Notes that cite their sources and flag when those sources change.
 
-Teeka points into frozen source snapshots with
-[W3C Web Annotation](https://www.w3.org/TR/annotation-model/) selectors, finds
-the cited span again after the source changes, and says whether the cited text
-drifted. Pointers name document sections by permanent line IDs from a
-pijul-core store; the core knows nothing about pijul or file formats.
+Teeka keeps a folder of Markdown notes read-only. Every change to them, by
+you or by a tool, arrives as a proposal that you approve or deny, so the
+notes only ever hold text someone signed off on. Each note can cite the
+files, lines and commits it rests on, and `teeka check` tells you when a
+cited source has moved, changed or gone. For web pages and
+other sources teeka has no history of, `teeka reanchor` finds a quoted
+passage again in a new copy of the page and says whether it changed.
+
+Teeka never calls a language model. Tools that write notes (a marking tool,
+an agent) run on their own and hand teeka a folder of files to propose.
+
+## How it works
+
+```mermaid
+flowchart LR
+  SRC[git repository<br/>of notes] -->|teeka import plan| PLAN[plan file<br/>copy / cite / review]
+  PLAN -->|teeka import apply| PROP[proposal]
+  TOOL[your tool or agent<br/>writes a folder] -->|teeka propose| PROP
+  PROP -->|teeka approve| NOTES[notes on disk<br/>read-only]
+  PROP -->|teeka deny| GONE[closed,<br/>nothing written]
+  NOTES -->|teeka check| FLAGS[citations that<br/>no longer hold]
+  NOTES -->|teeka status| STATE[open proposals,<br/>files edited by hand]
+```
+
+1. **Import** an existing repository of notes once: teeka writes a plan
+   saying which files it copies and which it only cites, you edit the plan,
+   settle the `review` rows, then apply it.
+2. **Propose** every later change as a folder of files.
+3. **Approve or deny** each proposal. Approved files are written read-only.
+4. **Check** that what the notes cite still holds.
+
+## Install
+
+```sh
+cargo install --path crates/teeka-cli
+```
+
+Run every command from the workspace folder: the folder that holds your
+notes and teeka's store, `.teeka/`. The first teeka command run in a folder
+makes it a workspace, so check where you are before you run one.
+
+## Quick start
+
+```text
+$ teeka import plan ~/code/research-notes --into research
+i1: 800 copy, 1500 cite, 50 review (source 3f1c2ab, 3 files modified)
+wrote .teeka/imports/i1.tsv; settle the review rows, then apply
+
+$ $EDITOR .teeka/imports/i1.tsv    # set each review row to copy or cite
+
+$ teeka import apply i1
+opened p1 "Import research-notes@3f1c2ab": 803 files and SOURCE.md
+next: teeka approve p1; then run marking when ready
+
+$ teeka approve p1
+approved p1; wrote 804 files, read-only
+
+$ teeka propose -m "Mark paper A" ~/marked
+opened p2 "Mark paper A": 0 new, 1 changed
+next: teeka approve p2 or teeka deny p2
+
+$ teeka approve p2
+approved p2; wrote 1 files, read-only
+```
 
 ## Commands
 
-- `teeka import plan SOURCE --into DIR` and `teeka import apply ID` bring a
-  git repository's notes into the workspace as one proposal
-  ([docs/import.md](docs/import.md)).
-- `teeka propose -m INTENT DIR` opens one proposal from a folder of
-  files (a marking tool's output, say): new files are added, tracked ones
-  with new text become edits, unchanged ones are left out; all or none.
-- `teeka check` reads every approved note with a Markdown parser and
-  reports citations that no longer hold: missing files and links, line
-  numbers past the end, links out of the workspace; unknown commits,
-  quoted code that drifted, and cited source files changed since the
-  import or only in the source's working tree, are warnings. Exits 1 on any
-  broken citation, 2 if it could not run ([docs/check.md](docs/check.md)).
-- `teeka approve P` approves a proposal and writes its files, read-only;
-  `teeka deny P` closes one without writing anything; `teeka write`
-  writes approved files not on disk yet (after an approve that stopped
-  partway); `teeka status` lists open proposals and files not as
-  approved.
-- `teeka settings show|get|history` read the settings;
-  `teeka settings set KEY VALUE -m WHY` and `unset KEY -m WHY` record a
-  user override, refusing a change without a reason (`-m` may stand
-  anywhere). A change holds `.teeka/settings.lock` while it reads and
-  rewrites the log; a lock left by a killed run is named, to remove by
-  hand. `teeka tune`, which records the tuned layer, is not built yet
-  (#13).
-- `teeka reanchor` re-anchors quote selectors for the benchmark
-  ([docs/reanchor.md](docs/reanchor.md)).
+### `teeka import plan SOURCE --into DIR`
 
-## How it is built
+Plans bringing a git repository's notes into the workspace under `DIR`.
+Nothing is copied yet. Every file in `SOURCE` gets one row in
+`.teeka/imports/i<n>.tsv`: `copy` (Markdown notes, copied in), `cite` (code,
+data, config: stays in the source, cited by commit and path) or `review`
+(undecided, such as untracked files). Edit the plan to settle every
+`review` row and to change any other row; apply refuses a plan with
+`review` rows left.
 
-Crates, the store and the re-anchoring algorithm are described in
-[docs/architecture.md](docs/architecture.md).
+```text
+$ teeka import plan ~/code/research-notes --into research
+i1: 800 copy, 1500 cite, 50 review (source 3f1c2ab, 3 files modified)
+wrote .teeka/imports/i1.tsv; settle the review rows, then apply
+```
+
+### `teeka import apply ID`
+
+Opens one proposal that does exactly what the plan says, plus a
+`SOURCE.md` naming the source, its commit and the cited files. It refuses a
+plan with `review` rows left, or a source that changed since the plan.
+
+```text
+$ teeka import apply i1
+teeka: i1: 50 rows still to review; set each to copy or cite
+$ $EDITOR .teeka/imports/i1.tsv
+$ teeka import apply i1
+opened p1 "Import research-notes@3f1c2ab": 803 files and SOURCE.md
+next: teeka approve p1; then run marking when ready
+```
+
+Details: [docs/import.md](docs/import.md).
+
+### `teeka propose -m INTENT DIR`
+
+Opens one proposal from a folder laid out like the workspace, such as a
+marking tool's output. Files teeka doesn't have yet are added, tracked files
+with new text become edits, unchanged files are left out. All of them go in,
+or none. `-m` may come before or after `DIR`. It refuses a folder that
+holds a symlink, a `.git` folder or a file that is not UTF-8 text, and one
+where nothing differs from what is approved.
+
+```text
+$ teeka propose -m "Mark paper A, add paper B" ~/marked
+opened p2 "Mark paper A, add paper B": 1 new, 1 changed
+next: teeka approve p2 or teeka deny p2
+```
+
+### `teeka approve PROPOSAL`
+
+Approves a proposal and writes its files, read-only. It refuses if a file
+it changes was approved by another proposal since this one was opened, or
+if a file it would write was changed by hand or already exists on disk:
+teeka never overwrites what it did not write.
+
+```text
+$ teeka approve p2
+approved p2; wrote 2 files, read-only
+```
+
+### `teeka deny PROPOSAL`
+
+Closes a proposal without writing anything.
+
+```text
+$ teeka deny p2
+denied p2
+```
+
+### `teeka status`
+
+Lists open proposals, then every file that is not as approved: changed
+outside teeka, missing, or approved but not written yet. Prints nothing when
+all is in order.
+
+```text
+$ teeka status
+p3	open	Mark paper C
+research/notes/paper-a.md	changed outside teeka
+```
+
+### `teeka write`
+
+Writes approved files that are not on disk: ones an approve that stopped
+partway did not get to, and ones deleted since. It never touches a file
+changed outside teeka; to drop such a change, delete the file and run
+`teeka write`.
+
+```text
+$ teeka write
+wrote 3 files, read-only
+```
+
+### `teeka check`
+
+Reads every approved note and checks each citation in it: links and
+wikilinks, cited files and line ranges, commits, and quoted code. Notes that
+came in by import are also checked against their source at the import
+commit. Missing files, line numbers past the end and links that leave the
+workspace break a citation; unknown commits, drifted quotes and source
+files changed since the import are warnings. It exits 1 if any citation
+breaks, 0 if there are only warnings, and 2 if it could not run. It never
+writes anything.
+
+```text
+$ teeka check
+research/plan.md:2: missing: gone.md
+research/plan.md:5: line out of range: src/a.py:40-42 (src/a.py has 12 lines)
+research/plan.md:12: warning: drifted quote: src/a.py (1 of 2 lines found in src/a.py)
+```
+
+What counts as a citation and how paths are found:
+[docs/check.md](docs/check.md).
+
+### `teeka settings`
+
+Settings are typed keys with a default. Every change is a line in
+`.teeka/settings.jsonl` saying who changed what, when and why, so the file is
+also the audit trail. A change needs a reason (`-m WHY`, anywhere on the
+line). While a change is written, teeka holds `.teeka/settings.lock`; if a
+run is killed and leaves it behind, teeka names it, and you remove it by
+hand.
+
+| Command | What it does |
+| --- | --- |
+| `teeka settings show [KEY]` | Every key (or one) with its value, where the value comes from, and what it means |
+| `teeka settings get KEY` | The value alone, for scripts |
+| `teeka settings set KEY VALUE -m WHY` | Override a key for this workspace |
+| `teeka settings unset KEY -m WHY` | Drop your override |
+| `teeka settings history KEY` | Every change to a key, oldest first |
+
+```text
+$ teeka settings set dedupe.similarity_cutoff 0.4 -m "too many near-duplicates merged"
+$ teeka settings show dedupe.similarity_cutoff
+dedupe.similarity_cutoff = 0.4 (user; default 0.34)
+  how similar two entries must be (0 to 1) to count as duplicates
+$ teeka settings history dedupe.similarity_cutoff
+2026-12-15T23:10:09.180514371+00:00	user	- -> 0.4	teeka settings	too many near-duplicates merged
+```
+
+`teeka tune`, which will fit values from logged cases, is not built yet
+([#13](https://github.com/d3banjan/teeka/issues/13)).
+
+### `teeka reanchor`
+
+Finds quoted spans again in a new snapshot of a source, for web pages and
+other sources teeka has no history of. It reads one JSON case per line on
+stdin and answers one line per case.
+
+```text
+$ echo '{"quote":"two","prefix":"one ","suffix":" three","src_start":4,"src_end":7,"text":"zero one two three"}' | teeka reanchor
+{"start":9,"end":12,"status":"moved","via":"quote"}
+```
+
+The status is `unchanged`, `moved`, `changed` or `orphaned`. Protocol:
+[docs/reanchor.md](docs/reanchor.md).
+
+## Benchmarks
+
+Re-anchoring quoted spans across real Wikipedia edits (26,391 cases):
+
+| Anchorer | Found exactly | Silent wrong anchors | Flags on unchanged text |
+| --- | --- | --- | --- |
+| Exact string match | 80.5% | not measured | not measured |
+| Fuzzy (diff-match-patch) | 83.9% | not measured | not measured |
+| `teeka reanchor` | 87.7% | 80 (0.3%) | 4 |
+| Line IDs + diff + context (prototype, not in teeka yet) | 90.3% | 15 | 488 |
+
+A silent wrong anchor points at the wrong text without a flag, the one error
+nobody notices. When teeka is unsure it answers `changed` or `orphaned`, so
+the caller can send the case to a person. The prototype trades 65 fewer
+silent errors for about 480 more flags. The baselines were scored on gold
+labels from before 28 corrections, so compare them loosely.
+
+Speed on a 4-core 2.3 GHz Xeon: re-anchoring takes 0.06 ms per unchanged
+quote and 3.3 ms per edited one on a 24 KB page; importing and approving
+1,000 notes takes about 2.5 s; proposing and approving one changed note
+takes about 0.02 s.
+
+Datasets, method and all numbers: [docs/benchmarks.md](docs/benchmarks.md).
+
+## Documentation
+
+- [docs/import.md](docs/import.md): the import plan file and `SOURCE.md`
+- [docs/check.md](docs/check.md): what `teeka check` reads and reports
+- [docs/reanchor.md](docs/reanchor.md): the `teeka reanchor` protocol
+- [docs/benchmarks.md](docs/benchmarks.md): correctness and speed
+- [docs/architecture.md](docs/architecture.md): crates, store and
+  re-anchoring algorithm
+- [docs/teeka-store-spec.md](docs/teeka-store-spec.md): store design and
+  build order
 
 ## Develop
 
@@ -55,4 +274,5 @@ randomized edit tests.
 ## License
 
 Apache-2.0, except `crates/teeka-store` and `crates/teeka-cli`, which are
-GPL-3.0-or-later (see their `LICENSE` files).
+GPL-3.0-or-later (see their `LICENSE` files). Why:
+[docs/architecture.md](docs/architecture.md#licensing).
