@@ -11,8 +11,36 @@ echo '{"quote":"two","prefix":"one ","suffix":" three","src_start":4,"src_end":7
 # {"start":9,"end":12,"status":"moved","via":"quote"}
 ```
 
-Input fields follow teeka-bench's `spans.jsonl` (`quote`, `prefix`, `suffix`,
-`src_start`, `src_end`), plus `text`, the new snapshot. A `score.py` anchorer can wrap it like this:
+## Input
+
+One JSON object per line; blank lines are skipped.
+
+| Field | Meaning |
+| --- | --- |
+| `quote` | the cited text, as it was |
+| `prefix`, `suffix` | text just before and after it in the old snapshot (optional, default empty) |
+| `src_start`, `src_end` | where the quote was in the old snapshot |
+| `copies` | how many copies of the quote the old snapshot held (optional) |
+| `text` | the new snapshot |
+
+Offsets count Unicode code points, as the W3C model requires.
+
+## Output
+
+One JSON object per input line, in order, flushed after each.
+
+| Field | Meaning |
+| --- | --- |
+| `start`, `end` | where the quote is now; both `null` when it is orphaned |
+| `status` | `unchanged` (same text, same place), `moved` (same text, elsewhere), `changed` (found, but the text differs) or `orphaned` (gone) |
+| `via` | how it was found: `position` (the old place still holds it), `quote` (exact search), `fuzzy` (approximate search) or `none` |
+
+A line that is not a valid case stops the run with `teeka: line N: ...` on
+stderr and exit code 1.
+
+## From Python
+
+A scorer can keep one process open and wrap it like this:
 
 ```python
 import json, subprocess
