@@ -45,7 +45,8 @@ fn w3c_json_round_trip() {
             "selector": [
                 {"type": "TextQuoteSelector", "exact": "def", "prefix": "abc ", "suffix": " ghi"},
                 {"type": "TextPositionSelector", "start": 4, "end": 7}
-            ]
+            ],
+            "copies": 1
         })
     );
     let back: TextAnchor = serde_json::from_value(json).unwrap();
@@ -64,4 +65,30 @@ fn w3c_json_rejects_malformed() {
     ] {
         assert!(serde_json::from_value::<TextAnchor>(bad).is_err());
     }
+}
+
+/// The quote's copy count is taken when the anchor is made, so re-anchoring
+/// can tell later that a copy vanished.
+#[test]
+fn anchor_counts_copies_of_its_quote() {
+    let s = Snapshot::new("see note, see note, and see note again");
+    let a = anchor(&s, 10..18, &opts()).unwrap();
+    assert_eq!(a.quote.exact, "see note");
+    assert_eq!(a.copies, Some(3));
+}
+
+/// Anchors written before copy counts existed still load; their count is
+/// unknown.
+#[test]
+fn w3c_json_without_copies_loads() {
+    let json = serde_json::json!({
+        "type": "SpecificResource",
+        "source": "urn:x:1",
+        "selector": [
+            {"type": "TextQuoteSelector", "exact": "def"},
+            {"type": "TextPositionSelector", "start": 4, "end": 7}
+        ]
+    });
+    let a: TextAnchor = serde_json::from_value(json).unwrap();
+    assert_eq!(a.copies, None);
 }

@@ -27,6 +27,20 @@ fn occurrences(text: &[char], pat: &[char]) -> Vec<usize> {
         .collect()
 }
 
+/// Separate (non-overlapping) copies of `pat` in `text`, counted left to
+/// right.
+pub(crate) fn count_copies(text: &[char], pat: &[char]) -> usize {
+    let mut n = 0;
+    let mut next = 0;
+    for i in occurrences(text, pat) {
+        if i >= next {
+            n += 1;
+            next = i + pat.len();
+        }
+    }
+    n
+}
+
 /// Best exact occurrence of `exact`: most matching context first, then
 /// nearest to `expected`, then leftmost.
 pub(crate) fn best_exact(
