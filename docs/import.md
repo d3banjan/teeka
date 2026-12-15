@@ -1,7 +1,7 @@
 # teeka import
 
 Bring an existing project's notes into a teeka workspace without touching
-the original. Defined by what the lean-mining import needed; anything else
+the original. Defined by what the first real import needed; anything else
 waits for a use.
 
 ## Flow
@@ -54,32 +54,33 @@ the next steps, and marking runs when the person starts it.
 ## Example
 
 ```text
-$ teeka import plan ~/Code/Research/lean-mining --into projects/lean-mining
-i1: 836 copy, 1460 cite, 59 review (source 20adfc9, 4 files modified)
+$ teeka import plan ~/code/research-notes --into projects/research-notes
+i1: 800 copy, 1500 cite, 50 review (source 3f1c2ab, 3 files modified)
 wrote .teeka/imports/i1.tsv; settle the review rows, then apply
 
 $ teeka import apply i1
-opened p7 "Import lean-mining@20adfc9": 840 files and SOURCE.md
+opened p7 "Import research-notes@3f1c2ab": 803 files and SOURCE.md
 next: teeka approve p7; then run marking when ready
 ```
 
 ## Plan file
 
 `.teeka/imports/i<n>.tsv`: a header of `# key: value` lines, then one row
-per file: action, path relative to the source, reason (the same columns as
-the lean-mining manifest). `uncommitted` is a digest of every file that is
-not as at the commit (modified or untracked) when the plan was made.
+per file: action, path relative to the source, reason (the same columns
+as the manifest the first import used). `uncommitted` is a digest of
+every file that is not as at the commit (modified or untracked) when the
+plan was made.
 
 ```text
-# source: /home/me/code/lean-mining
-# commit: 20adfc9
-# modified: status/papers/lazy-rudder.yaml
+# source: /home/me/code/research-notes
+# commit: 3f1c2ab
+# modified: status/papers/paper-a.yaml
 # uncommitted: blake3:5f0c…
-# into: projects/lean-mining
+# into: projects/research-notes
 copy	AGENTS.md	prose note
-copy	memory/feedback_trap_methodology.md	prose note
-cite	papers/lazy-rudder	submodule
-cite	src/Mining/Basic.lean	code, config or data
+copy	memory/feedback_baseline_first.md	prose note
+cite	papers/paper-a	submodule
+cite	src/core/basic.py	code, config or data
 review	scratch/notes-0505.md	untracked
 ```
 

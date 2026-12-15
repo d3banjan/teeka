@@ -241,13 +241,13 @@ Each step is one PR.
    Tests through `teeka_core::pointer::resolve`.
 The write side comes first, and only what `teeka import` needs: the
 benchmark work shapes the importer, the importer builds out the write side
-(starting with the lean-mining notes), and a benchmark then runs on teeka
+(starting with a real notes repository), and a benchmark then runs on teeka
 itself.
 
 ```mermaid
 flowchart LR
   B[benchmark findings<br/>markers, grep-friendly raw, span citation] --> I[teeka import<br/>step 4]
-  I --> W[write side, built out by importing lean-mining]
+  I --> W[write side, built out by a first real import]
   W --> R[read side: find, show, refs<br/>step 5]
   R --> T[benchmark with teeka:<br/>public sets imported read-only,<br/>teeka find vs rg]
 ```
