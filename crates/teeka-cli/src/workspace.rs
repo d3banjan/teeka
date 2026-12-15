@@ -88,28 +88,48 @@ pub fn approve(workspace: &Path, p: ProposalId) -> Result<Vec<String>, String> {
     if !problems.is_empty() {
         return Err(problems.join("\n"));
     }
-    // Write every file next to its place first, so a failed write leaves
-    // the proposal open and nothing approved.
-    let mut staged: Vec<(&String, String, String)> = Vec::new();
+    // Every text first, so a failure here stages nothing.
+    let mut texts = Vec::new();
     for path in &paths {
         let text = store
             .render(path, Channel::Proposal(p))
             .map_err(|e| format!("{path}: {e}"))?
             .text();
+        texts.push((path, text));
+    }
+    // A failed approve takes away its temps and the folders it made for
+    // them (only those, deepest first, and only if still empty).
+    let undo = |staged: &[(&String, String, String)], made: &[String]| {
+        for (_, tmp, _) in staged {
+            remove_temp(&files, tmp);
+        }
+        let mut made = made.to_vec();
+        made.sort_by_key(|f| std::cmp::Reverse(f.matches('/').count()));
+        for folder in &made {
+            let _ = files.remove_empty_dir(folder);
+        }
+    };
+    // Write every file next to its place first, so a failed write leaves
+    // the proposal open and nothing approved.
+    let mut staged: Vec<(&String, String, String)> = Vec::new();
+    let mut made = Vec::new();
+    for (path, text) in texts {
         let tmp = temp_path(path);
-        if let Err(e) = create_read_only(&files, workspace, &tmp, text.as_bytes()) {
-            for (_, tmp, _) in &staged {
-                remove_temp(&files, tmp);
+        match create_read_only(&files, workspace, &tmp, text.as_bytes()) {
+            Ok(folders) => made.extend(folders),
+            Err(e) => {
+                undo(&staged, &made);
+                return Err(format!("{path}: {e}"));
             }
-            return Err(format!("{path}: {e}"));
         }
         staged.push((path, tmp, text));
     }
-    if let Err(e) = store.approve(p) {
-        for (_, tmp, _) in &staged {
-            remove_temp(&files, tmp);
+    match store.approve(p) {
+        Ok(_) => {}
+        Err(e) => {
+            undo(&staged, &made);
+            return Err(e.to_string());
         }
-        return Err(e.to_string());
     }
     let mut finish = || -> Result<(), String> {
         for (path, tmp, text) in &staged {
@@ -135,9 +155,7 @@ pub fn approve(workspace: &Path, p: ProposalId) -> Result<Vec<String>, String> {
     };
     if let Err(e) = finish() {
         // Temp files left behind would block the next approve.
-        for (_, tmp, _) in &staged {
-            remove_temp(&files, tmp);
-        }
+        undo(&staged, &made);
         return Err(format!(
             "{e}; {p} is approved: run `teeka write` to write the rest"
         ));
@@ -252,7 +270,12 @@ fn in_the_way(workspace: &Path, tmp: &str) -> String {
 /// teeka. Refuses if anything is already there, a symlink included, and
 /// names it: it may be left by a killed run, but teeka does not delete what
 /// it did not create.
-fn create_read_only(files: &Root, workspace: &Path, tmp: &str, bytes: &[u8]) -> Result<(), String> {
+fn create_read_only(
+    files: &Root,
+    workspace: &Path,
+    tmp: &str,
+    bytes: &[u8],
+) -> Result<Vec<String>, String> {
     files.create_new(tmp, bytes, true).map_err(|e| {
         if e.kind() == std::io::ErrorKind::AlreadyExists {
             in_the_way(workspace, tmp)
