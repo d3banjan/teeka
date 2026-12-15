@@ -1,8 +1,25 @@
 //! Section pointers from teeka-core resolved against the store's view.
 
-use teeka_core::anchor::{Options, Snapshot, anchor, pattern_count};
+use teeka_core::anchor::{Options, Snapshot, TextAnchor, anchor};
 use teeka_core::pointer::{AnchoredBy, LineGraph, MoveMap, PointerStatus, resolve, section_at};
 use teeka_store::{Channel, Store, StoreView, markdown_heading};
+
+/// How many times `anchor`'s full pattern (prefix, quote and suffix) occurs
+/// in `text`, overlaps included. More than one means only the stored
+/// position tells the copies apart.
+fn pattern_count(anchor: &TextAnchor, text: &str) -> usize {
+    let q = &anchor.quote;
+    let pat: Vec<char> = format!("{}{}{}", q.prefix, q.exact, q.suffix)
+        .chars()
+        .collect();
+    let t: Vec<char> = text.chars().collect();
+    if pat.is_empty() || pat.len() > t.len() {
+        return 0;
+    }
+    t.windows(pat.len())
+        .filter(|w| *w == pat.as_slice())
+        .count()
+}
 
 const DOC: &str = "# Report
 Opening line.
