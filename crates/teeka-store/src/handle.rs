@@ -105,7 +105,31 @@ impl Root {
     pub fn create(path: &Path) -> io::Result<Root> {
         match Root::open(path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                std::fs::create_dir_all(path)?;
+                // The folders to make, outermost first, so each is made
+                // and its parent synced before the next.
+                let mut missing = Vec::new();
+                let mut at = path;
+                while std::fs::symlink_metadata(at).is_err() {
+                    missing.push(at);
+                    match at.parent() {
+                        Some(parent) if !parent.as_os_str().is_empty() => at = parent,
+                        _ => break,
+                    }
+                }
+                for folder in missing.into_iter().rev() {
+                    match std::fs::create_dir(folder) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                        Err(e) => return Err(e),
+                    }
+                    if let Some(parent) = folder.parent() {
+                        let parent = match parent.as_os_str().is_empty() {
+                            true => Path::new("."),
+                            false => parent,
+                        };
+                        sync_dir(&Dir::open_ambient_dir(parent, ambient_authority())?)?;
+                    }
+                }
                 Root::open(path)
             }
             opened => opened,
@@ -308,11 +332,13 @@ impl Root {
         sync_dir(&dir)
     }
 
-    /// Move the file at `from` over `to`, which may exist. On Windows a
-    /// read-only file at `to` is made writable first, or the rename fails.
+    /// Move the file at `from` over `to`, which may exist, in a folder that
+    /// already does. On Windows a read-only file at `to` is made writable
+    /// first, or the rename fails.
     pub fn rename(&self, from: &str, to: &str) -> io::Result<()> {
         let (from_dir, from_name) = self.parent(from, false)?;
-        let (to_dir, to_name) = self.parent(to, true)?;
+        // The target's folder must exist: a rename that fails makes none.
+        let (to_dir, to_name) = self.parent(to, false)?;
         replaceable(&to_dir, to_name)?;
         from_dir.rename(from_name, &to_dir, to_name)?;
         sync_dir(&to_dir)
@@ -322,7 +348,8 @@ impl Root {
     pub fn remove_file(&self, rel: &str) -> io::Result<()> {
         let (dir, name) = self.parent(rel, false)?;
         replaceable(&dir, name)?;
-        dir.remove_file(name)
+        dir.remove_file(name)?;
+        sync_dir(&dir)
     }
 
     /// The names in the folder at `rel` (`""` for the root itself); empty

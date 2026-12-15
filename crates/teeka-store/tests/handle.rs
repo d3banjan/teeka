@@ -137,3 +137,13 @@ fn a_symlinked_temp_name_is_named_and_a_failed_write_leaves_no_temp() {
     assert!(root.write("b.md", b"one\n").is_err());
     assert!(!ws.path().join(".teeka-tmp.b.md").exists());
 }
+
+#[test]
+fn a_rename_into_a_missing_folder_fails_and_makes_none() {
+    let ws = tempfile::tempdir().unwrap();
+    let root = Root::open(ws.path()).unwrap();
+    root.create_new("a.md", b"one\n", false).unwrap();
+    assert!(root.rename("a.md", "missing/a.md").is_err());
+    assert!(!ws.path().join("missing").exists());
+    assert!(ws.path().join("a.md").is_file());
+}
