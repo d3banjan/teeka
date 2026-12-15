@@ -346,6 +346,45 @@ fn a_failed_approve_leaves_no_folders_it_made() {
     assert!(!ws.path().join("new").exists());
 }
 
+/// Make `dir` read-only; `false` if that stops nothing (running as root).
+#[cfg(unix)]
+fn read_only_dir(dir: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let probe = dir.join(".probe");
+    if std::fs::write(&probe, "").is_ok() {
+        let _ = std::fs::remove_file(probe);
+        return false;
+    }
+    true
+}
+
+#[cfg(unix)]
+#[test]
+fn an_approve_that_cannot_close_its_proposal_still_stands() {
+    use std::os::unix::fs::PermissionsExt;
+    let ws = tempfile::tempdir().unwrap();
+    let p = proposal_with_new_note(ws.path());
+    let proposals = ws.path().join(".teeka/proposals");
+    if !read_only_dir(&proposals) {
+        eprintln!("skipped: permissions do not apply to this user");
+        return;
+    }
+    // Logged, then the proposal file cannot be removed.
+    let err = workspace::approve(ws.path(), p).unwrap_err();
+    std::fs::set_permissions(&proposals, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(err.contains("is approved"), "{err}");
+    assert!(err.contains("teeka write"), "{err}");
+
+    // The next run closes it and writes its files.
+    assert_eq!(
+        workspace::write(ws.path()).unwrap(),
+        ["projects/demo/notes.md"]
+    );
+    let status = workspace::status(ws.path()).unwrap();
+    assert!(status.proposals.is_empty() && status.files.is_empty());
+}
+
 #[test]
 fn a_failed_approve_leaves_no_folder_someone_else_made() {
     let ws = tempfile::tempdir().unwrap();

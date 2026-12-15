@@ -70,6 +70,8 @@ pub enum Error {
     NoIntent,
     #[error("no open proposal {0}")]
     NoProposal(ProposalId),
+    #[error("{0} is approved, but finishing it failed: {1}")]
+    Approved(ProposalId, Box<Error>),
     #[error("a file {0} changes was changed since it was opened; merging is not supported yet")]
     NeedsMerge(ProposalId),
     #[error("unreadable proposal file for {0}")]
@@ -996,11 +998,14 @@ impl Store {
     /// then the proposal file is removed. A crash between the two leaves a
     /// proposal whose patches are all logged, which the next open closes;
     /// a crash before the commit leaves the pristine behind, which the
-    /// next open rebuilds.
+    /// next open rebuilds. A failure once the patches are logged is
+    /// [`Error::Approved`]: the proposal stands, and this `Store` should be
+    /// opened again before it is used.
     pub fn approve(&mut self, p: ProposalId) -> Result<Vec<Hash>> {
         let proposal = self.proposal(p)?;
         let log = self.log()?;
         let since = log.get(proposal.base..).ok_or(Error::BadProposal(p))?;
+        let logged_before = log.len();
         let ours = self.files_touched(&proposal.patches)?;
         if !self.files_touched(since)?.is_disjoint(&ours) {
             return Err(Error::NeedsMerge(p));
@@ -1014,9 +1019,29 @@ impl Store {
         }
         drop(main);
         self.drop_proposal_channel(&txn, p)?;
-        self.append_log(&proposal.patches)?;
-        self.files.remove_file(&proposal_rel(p))?;
-        txn.commit().map_err(pijul)?;
+        if let Err(e) = self.append_log(&proposal.patches) {
+            // The log is replaced before its folder is synced: if that
+            // last step failed, the patches are logged all the same.
+            // An empty proposal leaves the log as it was, which says nothing
+            // about whether this write landed.
+            let logged = self.log().is_ok_and(|log| {
+                !proposal.patches.is_empty()
+                    && log.len() == logged_before + proposal.patches.len()
+                    && log.ends_with(&proposal.patches)
+            });
+            return Err(match logged {
+                true => Error::Approved(p, Box::new(e)),
+                false => e,
+            });
+        }
+        // Logged is approved. What is left only tidies up: a proposal file
+        // left open is closed, and a pristine out of step rebuilt, the next
+        // time the store opens.
+        let finish = || -> Result<()> {
+            self.files.remove_file(&proposal_rel(p))?;
+            txn.commit().map_err(pijul)
+        };
+        finish().map_err(|e| Error::Approved(p, Box::new(e)))?;
         Ok(proposal.patches)
     }
 

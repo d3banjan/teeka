@@ -126,6 +126,11 @@ pub fn approve(workspace: &Path, p: ProposalId) -> Result<Vec<String>, String> {
     }
     match store.approve(p) {
         Ok(_) => {}
+        // Approved all the same: its files are written by `teeka write`.
+        Err(e @ teeka_store::Error::Approved(..)) => {
+            undo(&staged, &made);
+            return Err(format!("{e}; run `teeka write` to write its files"));
+        }
         Err(e) => {
             undo(&staged, &made);
             return Err(e.to_string());
