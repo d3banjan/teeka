@@ -30,6 +30,10 @@ pub struct Key {
 }
 
 /// Every setting teeka knows. A name not listed here is refused.
+///
+/// Scaffolding: no command reads `dedupe.similarity_cutoff` yet. The
+/// first command that resolves a setting, with its one-run flag, and
+/// `teeka tune`, which records the tuned layer, come with #13.
 pub const KEYS: &[Key] = &[Key {
     name: "dedupe.similarity_cutoff",
     help: "how similar two entries must be (0 to 1) to count as duplicates",
