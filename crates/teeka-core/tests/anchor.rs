@@ -4,8 +4,25 @@
 
 use teeka_core::anchor::{
     Options, Snapshot, Status, TextAnchor, TextQuoteSelector, Via, anchor, anchor_quote,
-    find_quote, pattern_count, reanchor,
+    find_quote, reanchor,
 };
+
+/// How many times `anchor`'s full pattern (prefix, quote and suffix) occurs
+/// in `text`, overlaps included. More than one means only the stored
+/// position tells the copies apart.
+fn pattern_count(anchor: &TextAnchor, text: &str) -> usize {
+    let q = &anchor.quote;
+    let pat: Vec<char> = format!("{}{}{}", q.prefix, q.exact, q.suffix)
+        .chars()
+        .collect();
+    let t: Vec<char> = text.chars().collect();
+    if pat.is_empty() || pat.len() > t.len() {
+        return 0;
+    }
+    t.windows(pat.len())
+        .filter(|w| *w == pat.as_slice())
+        .count()
+}
 
 const DOC: &str = "Alpha opens the report. The river rose two metres overnight. \
                    Crews closed the bridge at dawn. Beta closes the report.";
@@ -126,9 +143,9 @@ fn find_quote_without_position() {
 
 /// Repeated boilerplate longer than the context makes an anchor ambiguous:
 /// its whole pattern (quote plus context) occurs more than once, and only
-/// the stored position separates the copies. pattern_count flags this.
+/// the stored position separates the copies.
 #[test]
-fn ambiguous_anchors_are_flagged() {
+fn boilerplate_longer_than_context_is_ambiguous() {
     let block = "Figures are provisional and may be revised later without any notice to readers.";
     let doc = format!("Intro. {block} Middle. {block} End.");
     let snap = Snapshot::new(&doc);
