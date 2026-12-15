@@ -8,7 +8,7 @@
   files), sync with the retrieval benchmark findings in
   d3banjan/teeka-benchmarks (run 2 and the LongMemEval runs: grep-friendly
   raw files won, with exact line spans for citation) and with the
-  lean-mining marker work (markers come back as proposals). Read those
+  marker work (markers come back as proposals). Read those
   first; don't design from this repo alone.
 - The read side (`teeka find`, `show`, `refs`) comes later and builds on
   what the write side writes.

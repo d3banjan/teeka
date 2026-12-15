@@ -10,12 +10,14 @@ fn a_new_file_shows_on_its_proposal_and_reaches_main_on_approve() {
     let ws = tempfile::tempdir().unwrap();
     let mut store = Store::open(ws.path()).unwrap();
     store.track("README.md", "# Workspace\n").unwrap();
-    let p = store.open_proposal("Import lean-mining@20adfc9").unwrap();
+    let p = store
+        .open_proposal("Import research-notes@3f1c2ab")
+        .unwrap();
     let hash = store
-        .stage_new(p, "projects/lean-mining/memory/trap.md", NOTE)
+        .stage_new(p, "projects/research-notes/memory/trap.md", NOTE)
         .unwrap();
 
-    let path = "projects/lean-mining/memory/trap.md";
+    let path = "projects/research-notes/memory/trap.md";
     assert_eq!(
         store.render(path, Channel::Proposal(p)).unwrap().text(),
         NOTE
