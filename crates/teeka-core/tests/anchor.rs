@@ -311,3 +311,58 @@ fn intact_edge_is_not_snapped() {
     assert_eq!(text.as_deref(), Some("The river rose 2 metres overnight."));
     assert_eq!(status, Status::Changed);
 }
+
+const CITED: &str = "Alpha says the sky is green (see Smith 2001) and moves on. \
+                     Beta says the moon is cheese (see Smith 2001) quite firmly. \
+                     Gamma says rivers run dry (see Smith 2001) every summer.";
+
+fn beta_citation() -> TextAnchor {
+    let start = CITED.find("cheese (").unwrap() + "cheese (".len();
+    let a = anchor(&Snapshot::new(CITED), start..start + 14, &opts()).unwrap();
+    assert_eq!(
+        (a.quote.exact.as_str(), a.copies),
+        ("see Smith 2001", Some(3))
+    );
+    a
+}
+
+/// The cited sentence is deleted, but the quote still occurs in two other
+/// sentences. Neither copy has the stored context, and one copy is gone, so
+/// the span is orphaned instead of silently landing on another sentence.
+#[test]
+fn vanished_copy_is_orphaned_not_moved() {
+    let new = CITED.replace(
+        " Beta says the moon is cheese (see Smith 2001) quite firmly.",
+        "",
+    );
+    assert_eq!(
+        resolve(&beta_citation(), &new),
+        (None, Status::Orphaned, Via::None)
+    );
+}
+
+/// All three copies survive, so a copy found without either context side is
+/// still taken.
+#[test]
+fn no_copy_lost_keeps_the_move() {
+    let new = CITED.replace(
+        "Beta says the moon is cheese (see Smith 2001) quite firmly.",
+        "Beta, firmly: (see Smith 2001).",
+    );
+    let (text, status, _) = resolve(&beta_citation(), &new);
+    assert_eq!(text.as_deref(), Some("see Smith 2001"));
+    assert_eq!(status, Status::Moved);
+}
+
+/// With the count unknown (an anchor from before counts were stored), the
+/// old behaviour holds: the nearest copy is taken.
+#[test]
+fn unknown_count_keeps_the_old_behaviour() {
+    let mut a = beta_citation();
+    a.copies = None;
+    let new = CITED.replace(
+        " Beta says the moon is cheese (see Smith 2001) quite firmly.",
+        "",
+    );
+    assert_eq!(resolve(&a, &new).1, Status::Moved);
+}
