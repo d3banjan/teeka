@@ -1,0 +1,800 @@
+//! `teeka check`: every citation in the approved notes, checked against
+//! the workspace and, for imported notes, against the source repository
+//! at the commit they were imported from. Read-only, no models. A citation
+//! is a Markdown link, a wikilink, inline code that is wholly a
+//! path (with optional lines) or a commit hash, a fenced block quoting a
+//! file cited just above it, and paths and commits named in prose.
+
+use std::path::Path;
+use std::process::Command;
+use teeka_cli::check::{self, Problem};
+use teeka_cli::import::{self, ImportId};
+use teeka_cli::workspace;
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn write(dir: &Path, path: &str, text: &str) {
+    let file = dir.join(path);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, text).unwrap();
+}
+
+const CODE: &str = "def area(r):\n    return 3.14 * r * r\n\ndef unused():\n    pass\n";
+
+/// A source repository with `notes`, plus `src/geometry.py` (cited, not
+/// copied), imported into `research/` and approved. Returns the
+/// workspace, the source and the import commit.
+fn imported(notes: &[(&str, &str)]) -> (tempfile::TempDir, tempfile::TempDir, String) {
+    let src = tempfile::tempdir().unwrap();
+    git(src.path(), &["init", "-q"]);
+    write(src.path(), "src/geometry.py", CODE);
+    write(src.path(), "docs/other.md", "# Other\n");
+    for (path, text) in notes {
+        write(src.path(), path, text);
+    }
+    git(src.path(), &["add", "-A"]);
+    git(src.path(), &["commit", "-q", "-m", "first"]);
+    let commit = git(src.path(), &["rev-parse", "HEAD"]).trim().to_string();
+    let ws = tempfile::tempdir().unwrap();
+    import::plan(ws.path(), src.path(), Path::new("research")).unwrap();
+    let plan = import::read_plan(ws.path(), ImportId(1)).unwrap();
+    let done = import::apply(ws.path(), &plan).unwrap();
+    workspace::approve(ws.path(), done.proposal).unwrap();
+    (ws, src, commit)
+}
+
+fn problems(ws: &Path) -> Vec<(String, usize, Problem, String)> {
+    check::check(ws)
+        .unwrap()
+        .findings
+        .into_iter()
+        .map(|f| (f.note, f.line, f.problem, f.reference))
+        .collect()
+}
+
+#[test]
+fn a_workspace_whose_references_all_resolve_has_no_problems() {
+    let note = "# Plan\n\nSee [the other note](other.md) and `src/geometry.py`.\n\
+                The area is in ../src/geometry.py:2, and [[other]] says more.\n\
+                Upstream: https://example.org/x/missing.py\n";
+    let (ws, _src, _) = imported(&[("docs/plan.md", note)]);
+    assert_eq!(problems(ws.path()), []);
+}
+
+#[test]
+fn a_link_to_a_note_that_is_not_there_is_missing() {
+    let (ws, _src, _) = imported(&[(
+        "docs/plan.md",
+        "# Plan\n\nIntro.\n\nSee [gone](gone.md) and [[nowhere]].\n",
+    )]);
+    assert_eq!(
+        problems(ws.path()),
+        [
+            (
+                "research/docs/plan.md".into(),
+                5,
+                Problem::Missing,
+                "gone.md".into()
+            ),
+            (
+                "research/docs/plan.md".into(),
+                5,
+                Problem::Missing,
+                "nowhere".into()
+            ),
+        ]
+    );
+}
+
+#[test]
+fn absolute_paths_and_links_out_of_the_workspace_are_flagged() {
+    let (ws, _src, _) = imported(&[(
+        "docs/plan.md",
+        "[mine](/home/someone/notes/a.md) and [up](../../../../outside.md)\n",
+    )]);
+    let got: Vec<Problem> = problems(ws.path()).into_iter().map(|p| p.2).collect();
+    assert_eq!(got, [Problem::Absolute, Problem::Outside]);
+}
+
+#[test]
+fn a_cited_file_the_source_never_had_is_missing() {
+    let (ws, _src, _) = imported(&[(
+        "docs/plan.md",
+        "Uses `src/geometry.py` and `src/topology.py`.\n",
+    )]);
+    assert_eq!(
+        problems(ws.path()),
+        [(
+            "research/docs/plan.md".into(),
+            1,
+            Problem::Missing,
+            "src/topology.py".into()
+        )]
+    );
+}
+
+#[test]
+fn a_line_past_the_end_of_its_file_is_out_of_range() {
+    let (ws, _src, _) = imported(&[(
+        "docs/plan.md",
+        "Area at `src/geometry.py:2`, helper at `src/geometry.py:40-42`.\n",
+    )]);
+    assert_eq!(
+        problems(ws.path()),
+        [(
+            "research/docs/plan.md".into(),
+            1,
+            Problem::LineOutOfRange,
+            "src/geometry.py:40-42".into()
+        )]
+    );
+}
+
+#[test]
+fn a_commit_the_source_does_not_know_is_flagged() {
+    let (ws, src, commit) = imported(&[("docs/plan.md", "placeholder\n")]);
+    let short = &commit[..9];
+    // A second import of a note citing one real and one made-up commit.
+    write(
+        src.path(),
+        "docs/log.md",
+        &format!("Fixed in `{short}`; reverted in `abc1234def`.\n"),
+    );
+    git(src.path(), &["add", "-A"]);
+    git(src.path(), &["commit", "-q", "-m", "log"]);
+    import::plan(ws.path(), src.path(), Path::new("again")).unwrap();
+    let plan = import::read_plan(ws.path(), ImportId(2)).unwrap();
+    let done = import::apply(ws.path(), &plan).unwrap();
+    workspace::approve(ws.path(), done.proposal).unwrap();
+    let got: Vec<_> = problems(ws.path())
+        .into_iter()
+        .filter(|p| p.0 == "again/docs/log.md")
+        .collect();
+    assert_eq!(
+        got,
+        [(
+            "again/docs/log.md".into(),
+            1,
+            Problem::UnknownCommit,
+            "abc1234def".into()
+        )]
+    );
+}
+
+#[test]
+fn a_cited_file_changed_in_the_source_since_the_import_is_flagged() {
+    let (ws, src, _) = imported(&[("docs/plan.md", "Area in `src/geometry.py`.\n")]);
+    assert_eq!(problems(ws.path()), []);
+    write(
+        src.path(),
+        "src/geometry.py",
+        "def area(r):\n    return 3.1416 * r * r\n",
+    );
+    git(src.path(), &["commit", "-q", "-am", "pi"]);
+    let found = check::check(ws.path()).unwrap().findings;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].problem, Problem::Changed);
+    assert_eq!(found[0].reference, "src/geometry.py");
+    assert!(!found[0].problem.breaks());
+}
+
+#[test]
+fn a_quoted_block_that_no_longer_matches_its_file_is_drifted() {
+    let note = "From `src/geometry.py`:\n\n```python\ndef area(r):\n    return 3.0 * r * r\n```\n\n\
+                And from `src/geometry.py`:\n\n```python\ndef unused():\n    pass\n```\n";
+    let (ws, _src, _) = imported(&[("docs/plan.md", note)]);
+    let found = check::check(ws.path()).unwrap().findings;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].problem, Problem::DriftedQuote);
+    assert_eq!(found[0].line, 3);
+    assert_eq!(found[0].detail, "1 of 2 lines found in src/geometry.py");
+}
+
+#[test]
+fn references_inside_code_blocks_are_not_read_as_citations() {
+    let note = "Example:\n\n```text\nsee missing/file.py and [x](gone.md)\n```\n";
+    let (ws, _src, _) = imported(&[("docs/plan.md", note)]);
+    assert_eq!(problems(ws.path()), []);
+}
+
+#[test]
+fn notes_added_by_propose_are_checked_against_the_workspace() {
+    let ws = tempfile::tempdir().unwrap();
+    let from = tempfile::tempdir().unwrap();
+    write(from.path(), "a.md", "See [b](b.md) and [c](c.md).\n");
+    write(from.path(), "b.md", "# B\n");
+    let p = teeka_cli::propose::propose(ws.path(), "notes", from.path()).unwrap();
+    workspace::approve(ws.path(), p.proposal).unwrap();
+    assert_eq!(
+        problems(ws.path()),
+        [("a.md".into(), 1, Problem::Missing, "c.md".into())]
+    );
+}
+
+#[test]
+fn the_command_prints_one_line_per_problem_and_fails() {
+    let (ws, _src, _) = imported(&[("docs/plan.md", "Intro.\nSee [gone](gone.md).\n")]);
+    let out = Command::new(env!("CARGO_BIN_EXE_teeka"))
+        .arg("check")
+        .current_dir(ws.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "research/docs/plan.md:2: missing: gone.md\n"
+    );
+}
+
+/// Imports `notes` like `imported`, with `extra` files in the source
+/// that are not notes.
+fn imported_with(
+    notes: &[(&str, &str)],
+    extra: &[(&str, &str)],
+) -> (tempfile::TempDir, tempfile::TempDir, String) {
+    let mut all: Vec<(&str, &str)> = extra.to_vec();
+    all.extend_from_slice(notes);
+    imported(&all)
+}
+
+fn breaking(ws: &Path) -> Vec<(String, usize, Problem, String)> {
+    problems(ws).into_iter().filter(|p| p.2.breaks()).collect()
+}
+
+#[test]
+fn a_source_that_cannot_be_read_leaves_its_citations_unchecked() {
+    let (ws, src, _) = imported(&[(
+        "docs/plan.md",
+        "Uses `src/geometry.py` and `src/topology.py`, see [other](other.md).\n",
+    )]);
+    let src_path = src.path().to_path_buf();
+    drop(src);
+    assert!(!src_path.exists());
+    let report = check::check(ws.path()).unwrap();
+    assert_eq!(report.findings, []);
+    assert_eq!(report.unchecked, [src_path.display().to_string()]);
+}
+
+#[test]
+fn a_newer_plan_that_was_never_applied_does_not_change_the_answer() {
+    let (ws, src, _) = imported(&[("docs/plan.md", "Uses `src/geometry.py:2`.\n")]);
+    std::fs::remove_file(src.path().join("src/geometry.py")).unwrap();
+    git(src.path(), &["commit", "-q", "-am", "drop geometry"]);
+    import::plan(ws.path(), src.path(), Path::new("research")).unwrap();
+    assert_eq!(breaking(ws.path()), []);
+    // The file is gone at the source's HEAD: a warning, not a failure.
+    let got: Vec<Problem> = problems(ws.path()).into_iter().map(|p| p.2).collect();
+    assert_eq!(got, [Problem::Changed]);
+}
+
+#[test]
+fn a_bare_name_that_several_files_share_gives_the_same_answer_every_run() {
+    let long = "x = 1\n".repeat(60);
+    let (ws, _src, _) = imported_with(
+        &[("docs/plan.md", "Helper at `util.py:50`.\n")],
+        &[
+            ("a/util.py", "x = 1\n"),
+            ("b/util.py", &long),
+            ("c/util.py", "x = 1\n"),
+        ],
+    );
+    let first = problems(ws.path());
+    assert_eq!(first, []);
+    for _ in 0..5 {
+        assert_eq!(problems(ws.path()), first);
+    }
+}
+
+#[test]
+fn a_code_block_that_shares_no_line_with_the_cited_file_is_not_a_quote() {
+    let note = "Run `src/geometry.py`:\n\n```bash\npython src/geometry.py --fast\n```\n\n\
+                Output of `src/geometry.py`:\n\n```\n12.56\n```\n";
+    let (ws, _src, _) = imported(&[("docs/plan.md", note)]);
+    assert_eq!(problems(ws.path()), []);
+}
+
+#[test]
+fn a_quote_is_checked_against_each_file_cited_just_above_it() {
+    let note = "Compare `src/geometry.py` with `docs/other.md`:\n\n\
+                ```python\ndef area(r):\n    return 3.14 * r * r\n```\n";
+    let (ws, _src, _) = imported(&[("docs/plan.md", note)]);
+    assert_eq!(problems(ws.path()), []);
+}
+
+#[test]
+fn words_in_prose_and_code_that_is_not_a_citation_are_not_read() {
+    let note = "Built on Node.js and D3.js; see util.py.\n\
+                The committee met; checksum 0a1b2c3d4e5f.\n\
+                Shell `[[ -f x ]]`, index `a[i](x)`, call `np.mean`, id `550e8400-e29b-41d4`.\n\
+                A list [[1, 2], [3, 4]] in prose.\n\
+                Upstream [fix](https://example.org/o/r/commit/abc1234def5).\n";
+    let (ws, _src, _) = imported(&[("docs/plan.md", note)]);
+    assert_eq!(problems(ws.path()), []);
+}
+
+#[test]
+fn links_are_read_the_way_markdown_reads_them() {
+    let note = "[a](my%20note.md), [b](<other.md>), [c](other.md?x=1), \
+                [[Other]], [[docs/other]], [d](./other.md#intro).\n\
+                | [[other\\|alias]] | x |\n| --- | --- |\n";
+    let (ws, _src, _) = imported(&[("docs/plan.md", note), ("docs/my note.md", "# Mine\n")]);
+    assert_eq!(problems(ws.path()), []);
+}
+
+#[test]
+fn line_numbers_on_links_are_checked_and_line_zero_means_the_whole_file() {
+    let note = "[area](../src/geometry.py#L999) and `src/geometry.py:0` \
+                and `src/geometry.py:2:5`.\n";
+    let (ws, _src, _) = imported(&[("docs/plan.md", note)]);
+    let got: Vec<(Problem, String)> = problems(ws.path())
+        .into_iter()
+        .map(|p| (p.2, p.3))
+        .collect();
+    assert_eq!(
+        got,
+        [(Problem::LineOutOfRange, "../src/geometry.py#L999".into()),]
+    );
+}
+
+#[test]
+fn lines_and_quotes_of_workspace_notes_are_checked_too() {
+    let note = "See `other.md:99`, and from `other.md`:\n\n```\n# Other\nNot in it.\n```\n";
+    let (ws, _src, _) = imported(&[("docs/plan.md", note)]);
+    let got: Vec<Problem> = problems(ws.path()).into_iter().map(|p| p.2).collect();
+    assert_eq!(got, [Problem::LineOutOfRange, Problem::DriftedQuote]);
+}
+
+#[test]
+fn a_renamed_source_file_counts_as_changed() {
+    let (ws, src, _) = imported(&[("docs/plan.md", "Area in `src/geometry.py`.\n")]);
+    git(src.path(), &["mv", "src/geometry.py", "src/geo.py"]);
+    git(src.path(), &["commit", "-q", "-m", "rename"]);
+    let got: Vec<Problem> = problems(ws.path()).into_iter().map(|p| p.2).collect();
+    assert_eq!(got, [Problem::Changed]);
+}
+
+#[test]
+fn fences_close_only_on_their_own_kind() {
+    let note = "```\n~~~\n[x](gone.md)\n```\n\n````\n```\n[y](gone.md)\n```\n````\n\n\
+                [z](gone.md)\n\n```\n[w](gone.md) is never closed\n";
+    let (ws, _src, _) = imported(&[("docs/plan.md", note)]);
+    let got: Vec<usize> = problems(ws.path()).into_iter().map(|p| p.1).collect();
+    assert_eq!(got, [12]);
+}
+
+#[test]
+fn a_cited_file_only_in_the_source_working_tree_is_a_warning() {
+    let (ws, src, _) = imported(&[("docs/plan.md", "Numbers in `results/run1.csv`.\n")]);
+    write(src.path(), ".gitignore", "results/\n");
+    write(src.path(), "results/run1.csv", "a,b\n1,2\n");
+    let found = check::check(ws.path()).unwrap().findings;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].problem, Problem::Untracked);
+    assert!(!found[0].problem.breaks());
+}
+
+#[test]
+fn warnings_alone_do_not_fail_the_command_and_say_they_are_warnings() {
+    let (ws, src, _) = imported(&[("docs/plan.md", "Area in `src/geometry.py`.\n")]);
+    write(
+        src.path(),
+        "src/geometry.py",
+        "def area(r):\n    return 0\n",
+    );
+    git(src.path(), &["commit", "-q", "-am", "zero"]);
+    let out = Command::new(env!("CARGO_BIN_EXE_teeka"))
+        .arg("check")
+        .current_dir(ws.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "research/docs/plan.md:1: warning: changed since import: src/geometry.py \
+         (src/geometry.py differs from the import commit)\n"
+    );
+}
+
+#[test]
+fn paths_and_commits_named_in_prose_are_read() {
+    let note = "Area in src/geometry.py:40, notes in gone/file.md (see geometry.py).\n\
+                Fixed in commit abc1234def; data at /home/someone/run.csv.\n";
+    let (ws, _src, _) = imported(&[("docs/plan.md", note)]);
+    let got: Vec<(usize, Problem, String)> = problems(ws.path())
+        .into_iter()
+        .map(|p| (p.1, p.2, p.3))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (1, Problem::LineOutOfRange, "src/geometry.py:40".into()),
+            (1, Problem::Missing, "gone/file.md".into()),
+            (2, Problem::UnknownCommit, "abc1234def".into()),
+            (2, Problem::Absolute, "/home/someone/run.csv".into()),
+        ]
+    );
+}
+
+#[test]
+fn a_note_proposed_later_into_an_import_folder_is_not_read_against_its_source() {
+    let (ws, _src, _) = imported(&[("docs/plan.md", "Uses `src/geometry.py`.\n")]);
+    // A folder mirrors the workspace: research/new.md lands beside the
+    // imported notes.
+    let from = tempfile::tempdir().unwrap();
+    write(from.path(), "research/new.md", "Uses `src/geometry.py`.\n");
+    let p = teeka_cli::propose::propose(ws.path(), "notes", from.path()).unwrap();
+    workspace::approve(ws.path(), p.proposal).unwrap();
+    let got: Vec<(String, Problem)> = problems(ws.path())
+        .into_iter()
+        .map(|p| (p.0, p.2))
+        .collect();
+    assert_eq!(got, [("research/new.md".into(), Problem::Missing)]);
+}
+
+#[test]
+fn a_later_plan_at_the_same_commit_does_not_change_which_notes_were_imported() {
+    let (ws, src, _) = imported(&[("docs/plan.md", "Uses `src/geometry.py:2`.\n")]);
+    // Plan again at the same commit and mark the note `cite`: never
+    // applied, so the approved import is unchanged.
+    import::plan(ws.path(), src.path(), Path::new("research")).unwrap();
+    let path = ws.path().join(".teeka/imports/i2.tsv");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let text = text.replace("copy\tdocs/plan.md", "cite\tdocs/plan.md");
+    std::fs::write(&path, text).unwrap();
+    assert_eq!(problems(ws.path()), []);
+}
+
+#[test]
+fn a_link_from_the_root_is_resolved_like_any_other_path() {
+    let note = "[other](/docs/../docs/other.md) and [up](/../outside.md)\n";
+    let (ws, _src, _) = imported(&[("docs/plan.md", note)]);
+    let got: Vec<Problem> = problems(ws.path()).into_iter().map(|p| p.2).collect();
+    assert_eq!(got, [Problem::Outside]);
+}
+
+#[test]
+fn a_partial_path_that_ends_exactly_one_file_is_found() {
+    let note = "See `shapes/circle.py:2`, `shapes/square.py` and lib/shapes/circle.py:9.\n";
+    let (ws, _src, _) = imported_with(
+        &[("docs/plan.md", note)],
+        &[("lib/shapes/circle.py", "r = 1\narea = 3.14\n")],
+    );
+    let got: Vec<(Problem, String)> = problems(ws.path())
+        .into_iter()
+        .map(|p| (p.2, p.3))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (Problem::Missing, "shapes/square.py".into()),
+            (Problem::LineOutOfRange, "lib/shapes/circle.py:9".into()),
+        ]
+    );
+}
+
+/// Imports the git repository at `src` into `research/` and approves it.
+fn import_repo(src: &Path) -> tempfile::TempDir {
+    let ws = tempfile::tempdir().unwrap();
+    import::plan(ws.path(), src, Path::new("research")).unwrap();
+    let plan = import::read_plan(ws.path(), ImportId(1)).unwrap();
+    let done = import::apply(ws.path(), &plan).unwrap();
+    workspace::approve(ws.path(), done.proposal).unwrap();
+    ws
+}
+
+#[test]
+fn a_partial_folder_path_that_ends_exactly_one_folder_is_found() {
+    let (ws, _src, _) = imported_with(
+        &[(
+            "docs/plan.md",
+            "Shapes live in `shapes/`, not `polygons/`.\n",
+        )],
+        &[("lib/shapes/circle.py", "r = 1\n")],
+    );
+    let got: Vec<String> = problems(ws.path()).into_iter().map(|p| p.3).collect();
+    assert_eq!(got, ["polygons/"]);
+}
+
+#[test]
+fn a_name_in_prose_that_the_source_once_had_is_missing() {
+    let src = tempfile::tempdir().unwrap();
+    git(src.path(), &["init", "-q"]);
+    write(src.path(), "results/old_run.json", "{}\n");
+    git(src.path(), &["add", "-A"]);
+    git(src.path(), &["commit", "-q", "-m", "run"]);
+    git(src.path(), &["rm", "-q", "results/old_run.json"]);
+    write(
+        src.path(),
+        "docs/plan.md",
+        "Numbers from old_run.json, built on Node.js.\n",
+    );
+    git(src.path(), &["add", "-A"]);
+    git(src.path(), &["commit", "-q", "-m", "drop the run"]);
+    let ws = import_repo(src.path());
+    let found = check::check(ws.path()).unwrap().findings;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].problem, Problem::Missing);
+    assert_eq!(found[0].reference, "old_run.json");
+    assert_eq!(
+        found[0].detail,
+        "in the source's history, not at the import commit"
+    );
+}
+
+#[test]
+fn a_commit_a_submodule_was_pinned_at_is_known() {
+    let src = tempfile::tempdir().unwrap();
+    git(src.path(), &["init", "-q"]);
+    let pinned = "0123456789abcdef0123456789abcdef01234567";
+    git(
+        src.path(),
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{pinned},paper"),
+        ],
+    );
+    write(
+        src.path(),
+        "docs/plan.md",
+        "The paper is at `0123456789ab`; nothing at `abcdef1234567`.\n",
+    );
+    git(src.path(), &["add", "docs/plan.md"]);
+    git(src.path(), &["commit", "-q", "-m", "pin the paper"]);
+    let ws = import_repo(src.path());
+    let got: Vec<(Problem, String)> = problems(ws.path())
+        .into_iter()
+        .map(|p| (p.2, p.3))
+        .collect();
+    assert_eq!(got, [(Problem::UnknownCommit, "abcdef1234567".into())]);
+}
+
+#[test]
+fn paths_in_indented_code_blocks_are_not_read() {
+    let note = "Example:\n\n    see missing/file.py and gone/thing.md\n\nEnd.\n";
+    let (ws, _src, _) = imported(&[("docs/plan.md", note)]);
+    assert_eq!(problems(ws.path()), []);
+}
+
+#[test]
+fn a_note_from_a_folder_spelt_another_way_finds_its_neighbours() {
+    // "café" in NFD: e + combining acute. teeka keeps the NFC name.
+    let folder = "cafe\u{301}";
+    let src = tempfile::tempdir().unwrap();
+    git(src.path(), &["init", "-q"]);
+    write(src.path(), &format!("{folder}/helper.py"), "x = 1\n");
+    write(
+        src.path(),
+        &format!("{folder}/plan.md"),
+        "See [code](helper.py).\n",
+    );
+    git(src.path(), &["add", "-A"]);
+    git(src.path(), &["commit", "-q", "-m", "first"]);
+    let ws = import_repo(src.path());
+    assert_eq!(problems(ws.path()), []);
+}
+
+#[test]
+fn the_import_commit_and_its_history_stay_known_after_a_history_rewrite() {
+    let (ws, src, commit) = imported(&[("docs/plan.md", "placeholder\n")]);
+    let first = commit.clone();
+    // A second import whose note cites the first commit...
+    write(
+        src.path(),
+        "docs/log.md",
+        &format!("Started at `{}`.\n", &first[..10]),
+    );
+    git(src.path(), &["add", "-A"]);
+    git(src.path(), &["commit", "-q", "-m", "log"]);
+    import::plan(ws.path(), src.path(), Path::new("again")).unwrap();
+    let plan = import::read_plan(ws.path(), ImportId(2)).unwrap();
+    let done = import::apply(ws.path(), &plan).unwrap();
+    workspace::approve(ws.path(), done.proposal).unwrap();
+    // ...then every branch is replaced by unrelated history.
+    let branch = git(src.path(), &["symbolic-ref", "--short", "HEAD"]);
+    git(src.path(), &["checkout", "-q", "--orphan", "fresh"]);
+    git(src.path(), &["commit", "-q", "-m", "fresh"]);
+    git(src.path(), &["branch", "-q", "-D", branch.trim()]);
+    let got: Vec<Problem> = problems(ws.path())
+        .into_iter()
+        .filter(|p| p.0.starts_with("again/"))
+        .map(|p| p.2)
+        .filter(|p| p.breaks())
+        .collect();
+    assert_eq!(got, []);
+}
+
+#[test]
+fn links_to_the_root_and_any_spelling_of_a_name_resolve() {
+    let ws = tempfile::tempdir().unwrap();
+    let from = tempfile::tempdir().unwrap();
+    // The link spells "café" in NFD; teeka names the file in NFC.
+    write(
+        from.path(),
+        "a.md",
+        "[root](.), [top](/), [cafe](cafe\u{301}.md), [[Other.MD]].\n",
+    );
+    write(from.path(), "café.md", "# Café\n");
+    write(from.path(), "Other.md", "# Other\n");
+    let p = teeka_cli::propose::propose(ws.path(), "notes", from.path()).unwrap();
+    workspace::approve(ws.path(), p.proposal).unwrap();
+    assert_eq!(problems(ws.path()), []);
+}
+
+#[test]
+fn drifted_quotes_and_unknown_commits_are_warnings() {
+    let note = "Fixed in `abc1234def`. From `src/geometry.py`:\n\n\
+                ```python\ndef area(r):\n    return 3.0 * r * r\n```\n";
+    let (ws, _src, _) = imported(&[("docs/plan.md", note)]);
+    let got: Vec<(Problem, bool)> = problems(ws.path())
+        .into_iter()
+        .map(|p| (p.2, p.2.breaks()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (Problem::UnknownCommit, false),
+            (Problem::DriftedQuote, false)
+        ]
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_teeka"))
+        .arg("check")
+        .current_dir(ws.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.lines().all(|l| l.contains(": warning: ")),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn links_with_any_uri_scheme_are_not_checked() {
+    let (ws, _src, _) = imported(&[(
+        "docs/plan.md",
+        "[a](tel:12345) [b](data:text/plain;base64,AAAA) ![c](data:image/png;base64,AAAA)\n\
+         [d](doi:10.1/x) [e](obsidian:open?x=1) [f](//example.org/x.md)\n",
+    )]);
+    assert_eq!(problems(ws.path()), []);
+}
+
+#[test]
+fn a_broken_plan_is_skipped_unless_an_import_rests_on_it() {
+    let (ws, src, _) = imported(&[("docs/plan.md", "Uses `src/geometry.py:2`.\n")]);
+    import::plan(ws.path(), src.path(), Path::new("research")).unwrap();
+    let plans = ws.path().join(".teeka/imports");
+    std::fs::write(plans.join("i2.tsv"), "garbage\n").unwrap();
+    assert_eq!(problems(ws.path()), []);
+    std::fs::write(plans.join("i1.tsv"), "garbage\n").unwrap();
+    let err = check::check(ws.path()).unwrap_err();
+    assert!(err.contains("i1.tsv"), "{err}");
+}
+
+#[test]
+fn a_path_in_prose_split_by_an_escape_is_read_whole() {
+    let (ws, _src, _) = imported(&[(
+        "docs/plan.md",
+        "Gone: docs/gone\\_file.md and docs/a\\_x/other.md here.\n",
+    )]);
+    let got: Vec<(Problem, String)> = problems(ws.path())
+        .into_iter()
+        .map(|p| (p.2, p.3))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (Problem::Missing, "docs/gone_file.md".into()),
+            (Problem::Missing, "docs/a_x/other.md".into()),
+        ]
+    );
+}
+
+#[test]
+fn a_file_committed_to_the_source_after_the_import_says_so() {
+    let (ws, src, _) = imported(&[("docs/plan.md", "Next: `src/later.py`.\n")]);
+    write(src.path(), "src/later.py", "x = 1\n");
+    git(src.path(), &["add", "-A"]);
+    git(src.path(), &["commit", "-q", "-m", "later"]);
+    let found = check::check(ws.path()).unwrap().findings;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].problem, Problem::AddedLater);
+    assert!(!found[0].problem.breaks());
+}
+
+#[test]
+fn a_wikilink_finds_notes_with_any_note_extension() {
+    let (ws, _src, _) = imported(&[
+        ("docs/plan.md", "See [[thing]] and [[page]].\n"),
+        ("docs/thing.markdown", "# Thing\n"),
+        ("docs/page.mdx", "# Page\n"),
+    ]);
+    assert_eq!(problems(ws.path()), []);
+}
+
+#[test]
+fn lines_of_a_symlink_in_the_source_are_not_checked_against_its_target_path() {
+    // `src/link.py` points at the five-line file; git stores only the
+    // one-line target path.
+    let src = tempfile::tempdir().unwrap();
+    git(src.path(), &["init", "-q"]);
+    write(src.path(), "src/geometry.py", CODE);
+    std::os::unix::fs::symlink("geometry.py", src.path().join("src/link.py")).unwrap();
+    write(src.path(), "docs/plan.md", "Area at `src/link.py:4`.\n");
+    git(src.path(), &["add", "-A"]);
+    git(src.path(), &["commit", "-q", "-m", "first"]);
+    let ws = import_repo(src.path());
+    assert_eq!(problems(ws.path()), []);
+}
+
+#[test]
+fn an_import_whose_plan_is_gone_stops_the_check() {
+    let (ws, _src, _) = imported(&[("docs/plan.md", "Uses `src/geometry.py:2`.\n")]);
+    std::fs::remove_file(ws.path().join(".teeka/imports/i1.tsv")).unwrap();
+    let err = check::check(ws.path()).unwrap_err();
+    assert!(err.contains("i1"), "{err}");
+}
+
+#[test]
+fn a_wikilink_names_a_note_or_a_file_by_its_whole_name() {
+    // As in Obsidian: `[[geometry.py]]` is that file; `[[geometry]]` is a
+    // note called geometry, which there is not.
+    let (ws, _src, _) = imported(&[("docs/plan.md", "See [[geometry.py]] and [[geometry]].\n")]);
+    let got: Vec<(Problem, String)> = problems(ws.path())
+        .into_iter()
+        .map(|p| (p.2, p.3))
+        .collect();
+    assert_eq!(got, [(Problem::Missing, "geometry".into())]);
+}
+
+#[test]
+fn a_source_note_copied_by_an_import_is_not_read_as_an_import_record() {
+    // The source itself was once an import: its own SOURCE.md is a note.
+    let (ws, _src, _) = imported(&[
+        ("docs/plan.md", "Uses `src/geometry.py:2`.\n"),
+        (
+            "docs/SOURCE.md",
+            "# Source\n\nImported from elsewhere at commit `abc1234`, plan `i9`.\n",
+        ),
+    ]);
+    assert_eq!(breaking(ws.path()), []);
+}
+
+#[test]
+fn a_plan_never_applied_does_not_hide_an_import_record() {
+    // An approved import into research/docs, whose plan is then lost, and
+    // an unapplied plan into research that would copy docs/SOURCE.md.
+    let src = tempfile::tempdir().unwrap();
+    git(src.path(), &["init", "-q"]);
+    write(src.path(), "src/geometry.py", CODE);
+    write(src.path(), "docs/SOURCE.md", "# Source\n");
+    write(src.path(), "plan.md", "Uses `src/geometry.py:2`.\n");
+    git(src.path(), &["add", "-A"]);
+    git(src.path(), &["commit", "-q", "-m", "first"]);
+    let ws = tempfile::tempdir().unwrap();
+    import::plan(ws.path(), src.path(), Path::new("research/docs")).unwrap();
+    let plan = import::read_plan(ws.path(), ImportId(1)).unwrap();
+    let done = import::apply(ws.path(), &plan).unwrap();
+    workspace::approve(ws.path(), done.proposal).unwrap();
+    import::plan(ws.path(), src.path(), Path::new("research")).unwrap();
+    std::fs::remove_file(ws.path().join(".teeka/imports/i1.tsv")).unwrap();
+    let err = check::check(ws.path()).unwrap_err();
+    assert!(err.contains("i1"), "{err}");
+}
