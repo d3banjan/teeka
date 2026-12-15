@@ -14,7 +14,7 @@ fn a_symlinked_store_directory_is_refused() {
         "proposals",
         "sidecars",
         "log",
-        "cache",
+        "ids",
         "imports",
     ] {
         let ws = tempfile::tempdir().unwrap();

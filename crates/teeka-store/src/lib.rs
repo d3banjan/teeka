@@ -270,7 +270,7 @@ impl Store {
             "proposals",
             "sidecars",
             "log",
-            "cache",
+            "ids",
             "imports",
         ] {
             not_a_symlink(&match part {
@@ -1317,9 +1317,9 @@ impl Store {
     /// of each vertex that a patch on `at` added to this file), and the
     /// ID maps of the moves into it.
     ///
-    /// For `main` these are cached in `.teeka/cache/<path>.ids` along with
-    /// how much of the log they cover, so only patches logged since are
-    /// read. A proposal starts from `main`'s history at its base, when the
+    /// For `main` these are cached in `.teeka/ids/<hash of path>.ids`
+    /// along with how much of the log they cover, so only patches logged
+    /// since are read. A proposal starts from `main`'s history at its base, when the
     /// cache covers exactly that, and adds its own patches.
     fn history(&self, path: &str, at: Channel) -> Result<History> {
         let file = self.file_key(path)?;
@@ -1340,7 +1340,9 @@ impl Store {
             .ok_or(Error::BadLog(format!("{upto} entries")))?;
         self.scan(&base[from..], file, &mut history)?;
         if at == Channel::Main && from != upto {
-            self.write_cache(path, base, &history)?;
+            // Only a cache: one that cannot be written costs time next
+            // view, never this one.
+            let _ = self.write_cache(path, base, &history);
         }
         self.scan(&own, file, &mut history)?;
         Ok(history)
@@ -1749,7 +1751,7 @@ struct History {
 
 /// First line of a cache file, before the log count. It names the format,
 /// so a cache written by an older version is rebuilt rather than misread.
-const CACHE_HEADER: &str = "v2 log ";
+const CACHE_HEADER: &str = "v3 log ";
 
 /// A line ID as `Display` writes it: `change@offset`.
 fn parse_id(s: &str) -> Option<LineId> {
@@ -1857,8 +1859,12 @@ fn sidecar_rel(path: &str) -> String {
     format!(".teeka/sidecars/{path}")
 }
 
+/// The ID cache of `path`: one flat folder, each named by its path's
+/// hash, so no name is too long and no document's name can collide with
+/// another's cache. The folder is new with this layout (the old one was
+/// `cache/`, by path), so nothing an older version left can be in the way.
 fn cache_rel(path: &str) -> String {
-    format!(".teeka/cache/{path}.ids")
+    format!(".teeka/ids/{}.ids", blake3::hash(path.as_bytes()).to_hex())
 }
 
 /// Refuse `path` if it is a symlink; a missing path is fine.
