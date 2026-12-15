@@ -93,6 +93,7 @@ const USAGE: &str = "usage:
   teeka import plan SOURCE --into DIR
   teeka import apply ID
   teeka propose -m INTENT DIR
+  teeka check
   teeka approve PROPOSAL
   teeka deny PROPOSAL
   teeka write
@@ -169,6 +170,45 @@ fn propose(intent: &str, from: &str) -> Result<(), String> {
         done.proposal, done.proposal
     );
     Ok(())
+}
+
+/// `teeka check`: one line per problem on stdout; exits 1 if any
+/// citation is broken (a warning alone does not fail), 2 if it could not
+/// run.
+fn check() -> ExitCode {
+    match teeka_cli::check::check(Path::new(".")) {
+        Err(e) => {
+            eprintln!("teeka: {e}");
+            ExitCode::from(2)
+        }
+        Ok(report) => {
+            for f in &report.findings {
+                let detail = if f.detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", f.detail)
+                };
+                let warning = if f.problem.breaks() { "" } else { "warning: " };
+                println!(
+                    "{}:{}: {warning}{}: {}{detail}",
+                    f.note,
+                    f.line,
+                    f.problem.name(),
+                    f.reference
+                );
+            }
+            for s in &report.unchecked {
+                eprintln!(
+                    "teeka: source {s} could not be read; references into it were not checked"
+                );
+            }
+            if report.findings.iter().any(|f| f.problem.breaks()) {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+    }
 }
 
 /// `p<n>` as a proposal id.
@@ -370,6 +410,7 @@ fn main() -> ExitCode {
         ["reanchor"] => run(),
         ["import", rest @ ..] => import(rest),
         ["propose", "-m", intent, from] | ["propose", from, "-m", intent] => propose(intent, from),
+        ["check"] => return check(),
         ["approve", p] => approve(p),
         ["deny", p] => deny(p),
         ["write"] => write(),
