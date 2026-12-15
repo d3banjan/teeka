@@ -447,20 +447,50 @@ impl Root {
     /// The names in the folder at `rel` (`""` for the root itself); empty
     /// if there is no such folder.
     pub fn names(&self, rel: &str) -> io::Result<Vec<String>> {
+        let mut names: Vec<String> = self
+            .raw_names(rel, false)?
+            .into_iter()
+            .map(|n| n.to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        Ok(names)
+    }
+
+    /// [`Root::names`], split into the names that are UTF-8 and, shown
+    /// with replacement characters, the ones that are not: those cannot
+    /// be read back by name, so a caller that must see every file refuses
+    /// them instead of skipping them. A folder that is not there is an
+    /// error here, not an empty list, for the same reason.
+    pub fn utf8_names(&self, rel: &str) -> io::Result<(Vec<String>, Vec<String>)> {
+        let mut names = Vec::new();
+        let mut not_utf8 = Vec::new();
+        for name in self.raw_names(rel, true)? {
+            match name.into_string() {
+                Ok(name) => names.push(name),
+                Err(name) => not_utf8.push(name.to_string_lossy().into_owned()),
+            }
+        }
+        names.sort();
+        not_utf8.sort();
+        Ok((names, not_utf8))
+    }
+
+    fn raw_names(&self, rel: &str, must_exist: bool) -> io::Result<Vec<std::ffi::OsString>> {
         let dir = if rel.is_empty() {
             self.dir.try_clone()?
         } else {
             match self.parent(&format!("{rel}/x"), false) {
                 Ok((dir, _)) => dir,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound && !must_exist => {
+                    return Ok(Vec::new());
+                }
                 Err(e) => return Err(e),
             }
         };
         let mut names = Vec::new();
         for entry in dir.entries()? {
-            names.push(entry?.file_name().to_string_lossy().into_owned());
+            names.push(entry?.file_name());
         }
-        names.sort();
         Ok(names)
     }
 }

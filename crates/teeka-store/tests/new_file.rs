@@ -297,3 +297,78 @@ fn new_files_staged_together_are_added_all_or_none() {
         "c\n"
     );
 }
+
+#[test]
+fn new_files_and_edits_staged_together_are_kept_all_or_none() {
+    let ws = tempfile::tempdir().unwrap();
+    let mut store = Store::open(ws.path()).unwrap();
+    store.track("old.md", "old\n").unwrap();
+    let p = store.open_proposal("Refresh").unwrap();
+    // An edit to a file nobody tracks fails the whole call, adds included.
+    assert!(matches!(
+        store.stage_files(p, &[("a.md", "a\n")], &[("ghost.md", "g\n")]),
+        Err(Error::NotTracked(_))
+    ));
+    drop(store);
+    let mut store = Store::open(ws.path()).unwrap();
+    assert!(store.proposal(p).unwrap().patches.is_empty());
+    assert!(store.render("a.md", Channel::Proposal(p)).is_err());
+
+    let hashes = store
+        .stage_files(p, &[("a.md", "a\n")], &[("old.md", "new\n")])
+        .unwrap();
+    assert_eq!(hashes.len(), 2);
+    assert_eq!(store.proposal(p).unwrap().patches, hashes);
+    assert_eq!(
+        store.render("old.md", Channel::Proposal(p)).unwrap().text(),
+        "new\n"
+    );
+    store.approve(p).unwrap();
+    assert_eq!(
+        store.render("old.md", Channel::Main).unwrap().text(),
+        "new\n"
+    );
+    assert_eq!(store.render("a.md", Channel::Main).unwrap().text(), "a\n");
+}
+
+#[test]
+fn an_unchanged_edit_staged_with_new_files_is_left_out() {
+    let ws = tempfile::tempdir().unwrap();
+    let mut store = Store::open(ws.path()).unwrap();
+    store.track("old.md", "old\n").unwrap();
+    let p = store.open_proposal("Refresh").unwrap();
+    let hashes = store
+        .stage_files(p, &[("a.md", "a\n")], &[("old.md", "old\n")])
+        .unwrap();
+    assert_eq!(hashes.len(), 1);
+    assert_eq!(store.changed_paths(p).unwrap(), ["a.md"]);
+}
+
+#[test]
+fn new_files_can_be_checked_before_a_proposal_is_opened() {
+    let ws = tempfile::tempdir().unwrap();
+    let mut store = Store::open(ws.path()).unwrap();
+    store.track("old.md", "old\n").unwrap();
+    let p = store.open_proposal("First").unwrap();
+    store.stage_new(p, "markers/a.jsonl", "{}\n").unwrap();
+
+    store.check_new_files(&["notes/b.md"]).unwrap();
+    assert!(matches!(
+        store.check_new_files(&["old.md"]),
+        Err(Error::AlreadyTracked(_))
+    ));
+    assert!(matches!(
+        store.check_new_files(&["markers/a.jsonl"]),
+        Err(Error::AddedOnAnotherProposal(_))
+    ));
+    // Only the open proposal makes markers/, so nothing else may go in it.
+    assert!(matches!(
+        store.check_new_files(&["markers/b.jsonl"]),
+        Err(Error::AddedOnAnotherProposal(_))
+    ));
+    assert!(matches!(
+        store.check_new_files(&["old.md/x.md"]),
+        Err(Error::UnderAFile(_))
+    ));
+    assert_eq!(store.proposals().unwrap(), [p]);
+}

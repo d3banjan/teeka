@@ -82,6 +82,9 @@ Three library crates and the `teeka` CLI exist so far.
 - `teeka import plan SOURCE --into DIR` and `teeka import apply ID` bring a
   git repository's notes into the workspace as one proposal
   ([docs/import.md](docs/import.md)).
+- `teeka propose -m INTENT DIR` opens one proposal from a folder of
+  files (a marking tool's output, say): new files are added, tracked ones
+  with new text become edits, unchanged ones are left out; all or none.
 - `teeka approve P` approves a proposal and writes its files, read-only;
   `teeka deny P` closes one without writing anything; `teeka write`
   writes approved files not on disk yet (after an approve that stopped

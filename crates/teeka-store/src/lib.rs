@@ -698,11 +698,55 @@ impl Store {
     /// file, in order; the proposal file is written once, and what the
     /// workspace holds is read once.
     pub fn stage_new_files(&mut self, p: ProposalId, files: &[(&str, &str)]) -> Result<Vec<Hash>> {
-        for (path, _) in files {
+        self.stage_files(p, files, &[])
+    }
+
+    /// Whether [`Store::stage_new_files`] would add each of `paths` on a
+    /// new proposal, checked without opening one: the same refusals
+    /// (tracked already, a folder, under a file, added or with a parent
+    /// folder only another open proposal adds), so a caller can refuse
+    /// before it opens anything.
+    pub fn check_new_files(&self, paths: &[&str]) -> Result<()> {
+        for path in paths {
+            check_path(path)?;
+        }
+        let txn = self.txn()?;
+        let mut alive = self.files_alive_on(&txn, &[open_channel(&txn, Channel::Main)?])?;
+        let mut open = Vec::new();
+        for q in self.proposals()? {
+            open.push(open_channel(&txn, Channel::Proposal(q))?);
+        }
+        let theirs = self.files_alive_on(&txn, &open)?;
+        for path in paths {
+            check_new_file(&txn, &alive, &theirs, path)?;
+            alive.push(path.to_string());
+        }
+        Ok(())
+    }
+
+    /// [`Store::stage_new_files`] for `new`, then [`Store::stage_text`]
+    /// for each of `edits` (tracked files and their new text), all in one
+    /// transaction with the proposal file written once: all or none, so a
+    /// run cut short never leaves the proposal with part of the set. An
+    /// edit whose text is already the proposal's is left out, as
+    /// [`Store::stage_text`] leaves it out.
+    pub fn stage_files(
+        &mut self,
+        p: ProposalId,
+        new: &[(&str, &str)],
+        edits: &[(&str, &str)],
+    ) -> Result<Vec<Hash>> {
+        for (path, _) in new.iter().chain(edits) {
             check_path(path)?;
         }
         let mut proposal = self.proposal(p)?;
         let at = Channel::Proposal(p);
+        let mut changed = Vec::new();
+        for &(path, text) in edits {
+            if self.render(path, at)?.text() != text {
+                changed.push((path, text));
+            }
+        }
         let txn = self.txn()?;
         // What `main` and this proposal hold, and what the other open
         // proposals add, read once; each staged file joins `alive`.
@@ -716,22 +760,8 @@ impl Store {
         }
         let theirs = self.files_alive_on(&txn, &others)?;
         let mut hashes = Vec::new();
-        for (path, text) in files {
-            if pijul_core::fs::find_inode(&*txn.read(), path).is_ok() {
-                // The tree of paths is shared, so a path another open
-                // proposal adds is in it too, though not on `main` or this
-                // proposal. A folder is in it as well.
-                let inside = format!("{path}/");
-                let all = || alive.iter().chain(&theirs);
-                return Err(if alive.iter().any(|f| f == path) {
-                    Error::AlreadyTracked(path.to_string())
-                } else if all().any(|f| f.starts_with(&inside)) {
-                    Error::AFolder(path.to_string())
-                } else {
-                    Error::AddedOnAnotherProposal(path.to_string())
-                });
-            }
-            check_new_parents(&alive, &theirs, path)?;
+        for (path, text) in new {
+            check_new_file(&txn, &alive, &theirs, path)?;
             txn.write().add_file(path, 0).map_err(pijul)?;
             let channel = open_channel(&txn, at)?;
             hashes.push(self.record(
@@ -748,6 +778,26 @@ impl Store {
                 },
             )?);
             alive.push(path.to_string());
+        }
+        let alive: HashSet<String> = alive.into_iter().collect();
+        for (path, text) in changed {
+            if !alive.contains(path) {
+                return Err(Error::NotTracked(path.to_string()));
+            }
+            let channel = open_channel(&txn, at)?;
+            hashes.push(self.record(
+                &txn,
+                &channel,
+                path,
+                text,
+                Meta {
+                    message: &proposal.intent,
+                    kind: "edit",
+                    commit: Some(p),
+                    removes: &[],
+                    moves: None,
+                },
+            )?);
         }
         // Nothing is kept until here: a failure above drops the
         // transaction, and the change files it wrote are never named.
@@ -1842,6 +1892,31 @@ pub fn markdown_heading(line: &str) -> Option<u8> {
 /// created: both proposals would create it, and pijul keeps only one
 /// of the two, so a rebuild would lose the other's files. Once that
 /// proposal is approved, the directory is on `main` and can be shared.
+/// Why `path` cannot be added beside `alive` (files on `main` and the
+/// proposal being staged) and `theirs` (files other open proposals add).
+fn check_new_file(
+    txn: &ArcTxn<Txn>,
+    alive: &[String],
+    theirs: &[String],
+    path: &str,
+) -> Result<()> {
+    if pijul_core::fs::find_inode(&*txn.read(), path).is_ok() {
+        // The tree of paths is shared, so a path another open proposal
+        // adds is in it too, though not on `main` or this proposal. A
+        // folder is in it as well.
+        let inside = format!("{path}/");
+        let mut all = alive.iter().chain(theirs);
+        return Err(if alive.iter().any(|f| f == path) {
+            Error::AlreadyTracked(path.to_string())
+        } else if all.any(|f| f.starts_with(&inside)) {
+            Error::AFolder(path.to_string())
+        } else {
+            Error::AddedOnAnotherProposal(path.to_string())
+        });
+    }
+    check_new_parents(alive, theirs, path)
+}
+
 fn check_new_parents(alive: &[String], theirs: &[String], path: &str) -> Result<()> {
     let has = |files: &[String], dir: &str| match dir {
         "" => !files.is_empty(),

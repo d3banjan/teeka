@@ -269,8 +269,9 @@ above and come back when a use needs them:
 
 - Merge rules R1 to R4 and the scratch-channel approve (import is one
   writer; a stale proposal is refused, as now).
-- The verbs `edit`, `insert`, `swap`, `reorder`, `propose`, `review`,
-  `reindex`, and `approve --max-behind N`.
+- The verbs `edit`, `insert`, `swap`, `reorder`, `review`, `reindex`,
+  and `approve --max-behind N`. (`propose` came back as the way a tool
+  hands a folder of output over as one proposal.)
 - Per-machine log files and proposal-ID prefixes (import runs on one
   machine).
 

@@ -69,6 +69,15 @@ fn files_are_created_replaced_moved_and_removed_in_place() {
     root.remove_file("a/b/new.md").unwrap();
     assert!(root.read("a/b/new.md").unwrap().is_none());
     assert!(root.names("nowhere").unwrap().is_empty());
+    // A caller that must see every file learns the folder is gone.
+    assert_eq!(
+        root.utf8_names("nowhere").unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    assert_eq!(
+        root.utf8_names("a").unwrap(),
+        (vec!["b".into(), "log".into()], vec![])
+    );
 }
 
 #[test]
