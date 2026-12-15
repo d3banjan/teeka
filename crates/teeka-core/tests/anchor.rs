@@ -272,3 +272,42 @@ fn random_edits_inside_span_are_drift() {
         }
     }
 }
+
+/// An edit that runs past the end of the quote: the fuzzy match alone would
+/// stop at the old quote's length, mid-edit. The stored suffix still sits
+/// right after the new text, so the end snaps to it.
+#[test]
+fn edit_at_the_end_snaps_to_the_suffix() {
+    let a = quote_anchor(DOC, "The river rose two metres");
+    let new = DOC.replace("rose two metres", "rose two and a half metres");
+    let (text, status, via) = resolve(&a, &new);
+    assert_eq!(
+        text.as_deref(),
+        Some("The river rose two and a half metres")
+    );
+    assert_eq!((status, via), (Status::Changed, Via::Fuzzy));
+}
+
+/// The same at the start: the stored prefix marks where the span begins.
+#[test]
+fn edit_at_the_start_snaps_to_the_prefix() {
+    let a = quote_anchor(DOC, "two metres overnight.");
+    let new = DOC.replace("two metres overnight", "nearly three full metres overnight");
+    let (text, status, _) = resolve(&a, &new);
+    assert_eq!(text.as_deref(), Some("nearly three full metres overnight."));
+    assert_eq!(status, Status::Changed);
+}
+
+/// An edge whose own characters still match is left where it is, even when
+/// the context beside it moved: the edit was elsewhere.
+#[test]
+fn intact_edge_is_not_snapped() {
+    let a = quote_anchor(DOC, "The river rose two metres overnight.");
+    let new = DOC.replace(
+        "The river rose two metres overnight.",
+        "Note. The river rose 2 metres overnight.",
+    );
+    let (text, status, _) = resolve(&a, &new);
+    assert_eq!(text.as_deref(), Some("The river rose 2 metres overnight."));
+    assert_eq!(status, Status::Changed);
+}

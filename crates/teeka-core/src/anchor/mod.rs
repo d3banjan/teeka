@@ -209,6 +209,10 @@ pub fn reanchor(anchor: &TextAnchor, new: &str, opts: &Options) -> Resolution {
         return found(pos.clone(), Via::Position);
     }
     match find(&t, &exact, &prefix, &suffix, pos.start, opts) {
+        Some((span, Via::Fuzzy)) => found(
+            search::snap_edges(&t, &exact, &prefix, &suffix, span),
+            Via::Fuzzy,
+        ),
         Some((span, via)) => found(span, via),
         None => Resolution {
             span: None,
