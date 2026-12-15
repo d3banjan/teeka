@@ -94,10 +94,6 @@ fn parse_refuses_lines_record_would_refuse_and_names_the_line() {
     for (bad, says) in [
         ("not json", "line 2"),
         (
-            r#"{"at":"t","key":"dedupe.similarity_cutoff","layer":"user","value":7,"was":null,"by":"me","why":"ok"}"#,
-            "outside",
-        ),
-        (
             r#"{"at":"t","key":"dedupe.similarity_cutoff","layer":"user","value":0.5,"was":null,"by":"me","why":""}"#,
             "reason",
         ),
@@ -165,4 +161,18 @@ fn lines_for_keys_or_layers_this_build_does_not_know_are_skipped_not_fatal() {
     let mut log = log;
     log.record(change(Layer::User, Some(0.5), "after the newer lines"))
         .unwrap();
+}
+
+#[test]
+fn a_stored_value_outside_today_s_range_is_read_not_refused() {
+    // Recorded when the range was wider; a narrower range in a later
+    // build must not break the log.
+    let wide = r#"{"at":"t","key":"dedupe.similarity_cutoff","layer":"user","value":7,"was":null,"by":"me","why":"ok"}"#;
+    let mut log = Log::parse(&format!("{wide}\n")).unwrap();
+    assert_eq!(log.current(CUTOFF, Layer::User), Some(7.0));
+    // It can be replaced by a value inside the range.
+    log.record(change(Layer::User, Some(0.5), "back in range"))
+        .unwrap();
+    // Recording still checks the range.
+    assert!(log.record(change(Layer::User, Some(8.0), "x")).is_err());
 }

@@ -240,6 +240,9 @@ fn settings(args: &[&str]) -> Result<(), String> {
             };
             for name in names {
                 let r = resolve(&log, name, None)?;
+                for note in &r.ignored {
+                    eprintln!("teeka: {note}");
+                }
                 let source = match r.source {
                     Source::Default => "default",
                     Source::Tuned => "tuned",
@@ -258,7 +261,13 @@ fn settings(args: &[&str]) -> Result<(), String> {
                 println!("  {}", r.key.help);
             }
         }
-        ["get", name] => println!("{}", resolve(&read(workspace)?, name, None)?.value),
+        ["get", name] => {
+            let r = resolve(&read(workspace)?, name, None)?;
+            for note in &r.ignored {
+                eprintln!("teeka: {note}");
+            }
+            println!("{}", r.value);
+        }
         ["set", name, value, "-m", why] => {
             let value: f64 = value
                 .parse()

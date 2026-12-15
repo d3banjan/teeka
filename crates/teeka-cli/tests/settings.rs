@@ -229,3 +229,31 @@ fn tune_is_not_implemented_yet() {
     assert_eq!(o.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&o.stderr).contains("not implemented"));
 }
+
+#[test]
+fn a_stored_value_outside_today_s_range_is_named_and_falls_back() {
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::create_dir(ws.path().join(".teeka")).unwrap();
+    std::fs::write(
+        ws.path().join(".teeka/settings.jsonl"),
+        r#"{"at":"t","key":"dedupe.similarity_cutoff","layer":"user","value":7,"was":null,"by":"me","why":"when the range was wider"}
+"#,
+    )
+    .unwrap();
+    let get = teeka(ws.path(), &["settings", "get", CUTOFF]);
+    assert_eq!(stdout(&get), "0.34\n");
+    let err = String::from_utf8_lossy(&get.stderr);
+    assert_eq!(
+        err,
+        "teeka: user value ignored, dedupe.similarity_cutoff: 7 is outside 0..=1\n"
+    );
+    // A change in range replaces it.
+    stdout(&teeka(
+        ws.path(),
+        &["settings", "set", CUTOFF, "0.5", "-m", "back in range"],
+    ));
+    assert_eq!(
+        stdout(&teeka(ws.path(), &["settings", "get", CUTOFF])),
+        "0.5\n"
+    );
+}
