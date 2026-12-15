@@ -85,6 +85,12 @@ Three library crates and the `teeka` CLI exist so far.
 - `teeka propose -m INTENT DIR` opens one proposal from a folder of
   files (a marking tool's output, say): new files are added, tracked ones
   with new text become edits, unchanged ones are left out; all or none.
+- `teeka check` reads every approved note with a Markdown parser and
+  reports citations that no longer hold: missing files and links, line
+  numbers past the end, links out of the workspace; unknown commits,
+  quoted code that drifted, and cited source files changed since the
+  import or only in the source's working tree, are warnings. Exits 1 on any
+  broken citation, 2 if it could not run ([docs/check.md](docs/check.md)).
 - `teeka approve P` approves a proposal and writes its files, read-only;
   `teeka deny P` closes one without writing anything; `teeka write`
   writes approved files not on disk yet (after an approve that stopped
