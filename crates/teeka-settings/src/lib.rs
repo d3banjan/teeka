@@ -104,3 +104,6 @@ pub fn resolve(log: &Log, name: &str, flag: Option<f64>) -> Result<Resolved, Str
         user,
     })
 }
+
+/// The change log's path inside a workspace, beside the store's own files.
+pub const LOG_PATH: &str = ".teeka/settings.jsonl";
