@@ -507,3 +507,13 @@ fn a_note_named_like_another_but_for_unicode_form_is_cited() {
     // A decomposed name alone is copied; apply stores it composed.
     assert_eq!(row(&plan, "re\u{301}sume\u{301}.md").action, Action::Copy);
 }
+
+#[test]
+fn a_plan_makes_a_workspace_that_does_not_exist_yet() {
+    let src = project();
+    let parent = tempfile::tempdir().unwrap();
+    let ws = parent.path().join("new/ws");
+    let plan = import::plan(&ws, src.path(), Path::new("projects/demo")).unwrap();
+    assert_eq!(plan.id, ImportId(1));
+    assert!(ws.join(".teeka/imports/i1.tsv").is_file());
+}
