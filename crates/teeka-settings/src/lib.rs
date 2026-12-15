@@ -56,3 +56,51 @@ impl Key {
         }
     }
 }
+
+/// Which layer an effective value came from, lowest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    Default,
+    Tuned,
+    User,
+    /// A flag on this one command run; never stored. Scaffolding: no
+    /// command takes one until #13.
+    Flag,
+}
+
+/// A setting's effective value, with every layer that holds one, so a
+/// caller can show what it overrides.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Resolved {
+    pub key: &'static Key,
+    pub value: f64,
+    pub source: Source,
+    pub tuned: Option<f64>,
+    pub user: Option<f64>,
+}
+
+/// The value of setting `name`: the highest of the key's default, the
+/// tuned value, the user override and `flag`.
+pub fn resolve(log: &Log, name: &str, flag: Option<f64>) -> Result<Resolved, String> {
+    let key = key(name).ok_or_else(|| format!("unknown setting {name}"))?;
+    if let Some(f) = flag {
+        key.check(f)?;
+    }
+    let tuned = log.current(name, Layer::Tuned);
+    let user = log.current(name, Layer::User);
+    let (value, source) = [
+        (flag, Source::Flag),
+        (user, Source::User),
+        (tuned, Source::Tuned),
+    ]
+    .into_iter()
+    .find_map(|(v, s)| v.map(|v| (v, s)))
+    .unwrap_or((key.default, Source::Default));
+    Ok(Resolved {
+        key,
+        value,
+        source,
+        tuned,
+        user,
+    })
+}
