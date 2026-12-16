@@ -11,7 +11,9 @@ is cited by path, line and commit, never by symbol.
 
 Notes are read with a Markdown parser, so nothing inside code blocks or
 inline code is taken for a link, and nothing in YAML front matter is read.
-Paths named in prose are read too (`see src/a.py:12`), but
+Paths named in prose are read too (`see src/a.py:12`), but a
+code block is not a quote unless it says so (a block under a citation is
+often a plan saying what to write, or a command), and
 a bare hash (`3f1c2ab`, in prose or inline code) is not a commit: session
 IDs and checksums look the same. A commit is cited by linking it.
 
@@ -24,7 +26,7 @@ IDs and checksums look the same. A commit is cited by linking it.
 | inline code that is wholly a path: `src/a.py`, `src/a.py:12`, `src/a.py:12-20`, `src/a.py:12:5`, `results/` | a cited file or folder, with lines |
 | a word in prose that is a path with an extension: `see src/a.py:12` | a guessed citation |
 | `[text](https://github.com/o/r/commit/3f1c2ab)` or `<https://...>`, GitLab's `/-/commit/`, `.patch` or `.diff` | a commit, if `o/r` is a remote of the note's source |
-| a fenced block within 3 lines of cited files | a quote, if it shares a line with one of them |
+| a fenced block whose info string names its file: ` ```lean quote=src/A.lean:10-20 ` | a quote of that file (the path is resolved like inline code) |
 
 A path in inline code needs one of the extensions `md`, `lean`, `py`, `rs`,
 `json`, `yaml`, `yml`, `toml`, `sh`, `ts`, `js`, `tsv`, `csv`, `txt`,
@@ -57,7 +59,7 @@ had, that name: a guess that names nothing is not reported.
 3. A bare file name or partial path in inline code or prose
    (`geometry.py`, `shapes/circle.py`) is found as the end of a path, in
    the source and then in the workspace. If several files end that way, it
-   counts as found and its lines are not checked.
+   counts as found and its lines are not checked, nor is a quote of it.
 4. Not at the import commit but in the source's working tree: a warning,
    "added to the source after import" if a later commit has it, else "not
    in the source's history" (ignored or untracked).
@@ -98,20 +100,23 @@ output.)
 | outside workspace | a relative link climbs above the workspace | yes |
 | line out of range | past the end of the file (`:0` names the whole file) | yes |
 | unknown commit | a linked commit of the source that its history does not have | no, a warning |
-| drifted quote | the block shares some lines with the file, not all | no, a warning |
+| drifted quote | the block has lines its file does not | no, a warning |
 | changed since import | the cited source file differs at the source's HEAD (renamed counts) | no, a warning |
 | added to the source after import | the file is in the source's working tree, committed after the import commit | no, a warning |
 | not in the source's history | the file is only in the source's working tree, never committed | no, a warning |
 
-A quote is checked line by line, ignoring indentation, blank lines and
-lines with an elision (`...` or `…`). A block that shares no line with any
-file cited above it (a command, an output) is not a quote. Every line
-counts, so a block that shares only a trivial line (`pass`, `}`) with a file
-cited just above it is read as a quote and drifts.
+A quote is checked line by line against the file at the import commit (or
+the approved note), ignoring indentation, blank lines and lines with an
+elision (`...` or `…`). With lines (`quote=a.py:10-20`, `#L10-L20`), only
+those lines of the file count; `:0` or none means the whole file. Every
+line of the block counts: a block with any line the file does not have
+there drifts, even if none of its lines is in the file. A `quote=` that
+names a folder or nothing (`quote=`, `quote=:3`) is missing; one that
+names a URL is not read. `quote=` may follow the language after a space or
+a comma (`rust,quote=a.rs`).
 
-Unknown commits and drifted quotes are warnings: a commit can be in the
-remote and not in this clone, and a block a plan prescribes looks like a
-quote to a deterministic check.
+Unknown commits are warnings because a commit can be in the remote and not
+in this clone. Drifted quotes are warnings too.
 
 The exit code is 1 when any citation breaks, 0 when there are only warnings
 or nothing to report, and 2 when the check could not run. A source that
@@ -121,7 +126,7 @@ citations into it that the workspace cannot answer are not checked.
 ```mermaid
 flowchart LR
     N[approved note] --> P[Markdown parser]
-    P --> C[links, wikilinks, paths,<br/>commits, fenced quotes]
+    P --> C[links, wikilinks, code paths,<br/>commit links, quote= blocks]
     C --> W{in workspace?}
     W -- yes --> OK[line and quote check]
     W -- no --> S{imported note?}
