@@ -41,6 +41,15 @@ flowchart LR
 cargo install --path crates/teeka-cli
 ```
 
+To let a coding agent work with the notes, install the agent skill,
+which teaches it to read, cite, propose and check (see
+[`teeka install`](#teeka-install---project---agents-md-and-teeka-install---user)):
+
+```sh
+teeka install --project    # this repository, committed with it
+teeka install --user       # every repository on this machine
+```
+
 Run every command from the workspace folder: the folder that holds your
 notes and teeka's store, `.teeka/`. The first teeka command run in a folder
 makes it a workspace, so check where you are before you run one.
@@ -261,6 +270,38 @@ $ teeka settings history dedupe.similarity_cutoff
 
 `teeka tune`, which will fit values from logged cases, is not built yet
 ([#13](https://github.com/d3banjan/teeka/issues/13)).
+
+### `teeka install --project [--agents-md]` and `teeka install --user`
+
+Writes the agent skill, [crates/teeka-cli/skill/SKILL.md](crates/teeka-cli/skill/SKILL.md),
+where coding agents look for skills. It tells an agent how to follow a
+note's citations, how to cite, how to propose a change from a scratch
+folder (approved notes are read-only), and when to run `teeka check
+--json`.
+
+| Written to | Read by |
+| --- | --- |
+| `.agents/skills/teeka/SKILL.md` | Codex, Cursor, GitHub Copilot, Gemini CLI, OpenCode |
+| `.claude/skills/teeka/SKILL.md` | Claude Code |
+
+`--project` writes them under the current folder, to commit with the
+repository; `--user` under your home folder, for every repository on
+this machine. There is no default: say which. `--project --agents-md`
+also keeps a short block in `AGENTS.md`, between `<!-- teeka:begin -->`
+and `<!-- teeka:end -->`, that points agents without skill support at the
+skill. Running install again brings every copy up to date and never adds
+a second block. Install refuses, writing nothing, if a symlink or a file
+is in the way of a copy, or if `AGENTS.md` has markers other than one
+begin line then one end line outside code blocks. Each file is replaced
+whole, through a temp file, so an interrupted install never leaves one
+half written.
+
+```text
+$ teeka install --project --agents-md
+wrote .agents/skills/teeka/SKILL.md (Codex, Cursor, Copilot, Gemini CLI, OpenCode)
+wrote .claude/skills/teeka/SKILL.md (Claude Code)
+updated AGENTS.md (agents that read AGENTS.md)
+```
 
 ### `teeka reanchor`
 
