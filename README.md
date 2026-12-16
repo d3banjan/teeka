@@ -8,9 +8,10 @@ notes only ever hold text someone signed off on. To change a note
 yourself, `teeka edit` opens it in your editor and turns what you save
 into a proposal. Each note can cite the
 files, lines and commits it rests on, and `teeka check` tells you when a
-cited source has moved, changed or gone. For web pages and
-other sources teeka has no history of, `teeka reanchor` finds a quoted
-passage again in a new copy of the page and says whether it changed.
+cited source has moved, changed or gone, following cited lines through
+every commit since the import. `teeka reanchor` finds a quoted passage
+again in a new copy of any text, from the selector alone or through the
+older copies you have, and says whether it changed.
 
 Teeka never calls a language model. Tools that write notes (a marking tool,
 an agent) run on their own and hand teeka a folder of files to propose.
@@ -308,16 +309,18 @@ updated AGENTS.md (agents that read AGENTS.md)
 
 ### `teeka reanchor`
 
-Finds quoted spans again in a new snapshot of a source, for web pages and
-other sources teeka has no history of. It reads one JSON case per line on
-stdin and answers one line per case.
+Finds quoted spans again in a new snapshot of a source. It reads one JSON
+case per line on stdin and answers one line per case. Given the older
+snapshots too, it carries the span through each diff and guesses far less
+(this is what `teeka check` does for cited lines).
 
 ```text
 $ echo '{"quote":"two","prefix":"one ","suffix":" three","src_start":4,"src_end":7,"text":"zero one two three"}' | teeka reanchor
 {"start":9,"end":12,"status":"moved","via":"quote"}
 ```
 
-The status is `unchanged`, `moved`, `changed` or `orphaned`. Protocol:
+The status is `unchanged`, `moved`, `changed`, `orphaned`, or, with
+history, `ambiguous`. Protocol, history lines included:
 [docs/reanchor.md](docs/reanchor.md).
 
 ## Exit codes
@@ -382,20 +385,22 @@ $ echo $?
 
 ## Benchmarks
 
-Re-anchoring quoted spans across real Wikipedia edits (26,391 cases):
+Re-anchoring quoted spans across real Wikipedia edits, on 200 articles the
+anchorers were not developed on (24,993 cases):
 
 | Anchorer | Found exactly | Silent wrong anchors | Flags on unchanged text |
 | --- | --- | --- | --- |
-| Exact string match | 80.5% | not measured | not measured |
-| Fuzzy (diff-match-patch) | 83.9% | not measured | not measured |
-| `teeka reanchor` | 87.7% | 80 (0.3%) | 4 |
-| Line IDs + diff + context (prototype, not in teeka yet) | 90.3% | 15 | 488 |
+| `teeka reanchor`, search only | 88.8% | 135 (0.5%) | 6 |
+| `teeka reanchor` with every revision (what `teeka check` uses) | 90.7% | 4 | 461 |
+
+On the 200 articles they were developed on (26,391 cases): exact string
+match finds 80.5%, fuzzy (diff-match-patch) 83.9%, search-only teeka 87.7%
+with 80 silent errors, and teeka with every revision 89.7% with 16.
 
 A silent wrong anchor points at the wrong text without a flag, the one error
-nobody notices. When teeka is unsure it answers `changed` or `orphaned`, so
-the caller can send the case to a person. The prototype trades 65 fewer
-silent errors for about 480 more flags. The baselines were scored on gold
-labels from before 28 corrections, so compare them loosely.
+nobody notices. When teeka is unsure it answers `changed`, `ambiguous` or
+`orphaned`, so the caller can send the case to a person. With history,
+teeka trades about 130 fewer silent errors for about 450 more flags.
 
 Speed on a 4-core 2.3 GHz Xeon: re-anchoring takes 0.06 ms per unchanged
 quote and 3.3 ms per edited one on a 24 KB page; importing and approving
