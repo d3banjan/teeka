@@ -133,6 +133,7 @@ impl From<StoreError> for Error {
             StoreError::NotBaked(_) => Error::refused(message).next("teeka status"),
             StoreError::Approved(..) => Error::refused(message).next("teeka write"),
             StoreError::NeedsMerge(p) => Error::refused(message).next(format!("teeka deny {p}")),
+            StoreError::NewerFormat { .. } => Error::refused(message),
             StoreError::Io(_)
             | StoreError::Pristine(_)
             | StoreError::MissingChange(_)
@@ -142,7 +143,8 @@ impl From<StoreError> for Error {
             | StoreError::BadMetadata(_)
             | StoreError::BadProposal(_)
             | StoreError::BadCounter(_)
-            | StoreError::BadLog(_) => Error::new(Class::Failed, message),
+            | StoreError::BadLog(_)
+            | StoreError::BadFormat(_) => Error::new(Class::Failed, message),
         }
     }
 }

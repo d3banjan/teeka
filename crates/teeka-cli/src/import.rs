@@ -229,6 +229,7 @@ pub fn plan(workspace: &Path, source: &Path, into: &Path) -> Result<Plan, Error>
     // The plan is written inside the workspace, never through a symlink;
     // a workspace not made yet is made now.
     let files = Root::create(workspace).map_err(|e| format!("{}: {e}", workspace.display()))?;
+    teeka_store::upgrade_format(&files, true)?;
     loop {
         let rel = plan_rel(plan.id);
         // Another plan made at the same moment may have taken this ID;
@@ -249,6 +250,7 @@ pub fn read_plan(workspace: &Path, id: ImportId) -> Result<Plan, Error> {
     let file = workspace.join(plan_rel(id));
     let fail = |e: &dyn std::fmt::Display| format!("{}: {e}", file.display());
     let files = Root::open(workspace).map_err(|e| fail(&e))?;
+    teeka_store::upgrade_format(&files, false)?;
     let text = files
         .read_to_string(&plan_rel(id))
         .map_err(|e| fail(&e))?
@@ -762,7 +764,7 @@ pub fn apply(workspace: &Path, plan: &Plan) -> Result<Applied, Error> {
     let note = dest(Path::new("SOURCE.md"))?;
     files.push((note, source_note(plan, commit, &in_commit)));
 
-    let mut store = Store::open(workspace).map_err(|e| e.to_string())?;
+    let mut store = Store::open(workspace)?;
     // Files on `main` and on every open proposal: whichever is approved
     // first, the other must still fit on disk.
     let mut existing = store.tracked().map_err(|e| e.to_string())?;

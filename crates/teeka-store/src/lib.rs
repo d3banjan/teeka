@@ -31,6 +31,15 @@ use teeka_core::pointer::{Line, LineGraph, LineId, LineState, MoveMap};
 /// Directory, under the workspace root, that holds the store.
 pub const STORE_DIR: &str = ".teeka";
 
+/// The layout of `.teeka/` this teeka reads and writes, recorded in
+/// `.teeka/format`. A store of an older format is upgraded when it is
+/// opened; a newer one is refused untouched. Raise it with every change to
+/// what the store keeps on disk, and add the step that upgrades the
+/// previous format to [`upgrade_format`]. A step that rewrites the truth (the
+/// log, change files, proposals, sidecars) copies `.teeka/` aside first;
+/// one that only changes the pristine can drop it, since it is a cache.
+pub const FORMAT: u32 = 1;
+
 /// Change files kept open at once by the change store.
 const CHANGE_CACHE: usize = 64;
 
@@ -80,12 +89,75 @@ pub enum Error {
     BadCounter(String),
     #[error("not a patch hash in .teeka/log: {0:?}")]
     BadLog(String),
+    #[error(
+        "this workspace's store is format {found}, made by a newer teeka; this teeka ({}) \
+         reads up to format {supported}: install a newer teeka",
+        env!("CARGO_PKG_VERSION")
+    )]
+    NewerFormat { found: u64, supported: u32 },
+    #[error(
+        "unreadable store format in .teeka/format: {0:?}; it must hold the number the \
+         teeka that made this store wrote there (a store without the file counts as \
+         the oldest format, so do not delete it)"
+    )]
+    BadFormat(String),
     #[error("{path} has {count} conflicts on {channel}")]
     Conflicted {
         path: String,
         channel: String,
         count: usize,
     },
+}
+
+/// Read the store's format and bring it to [`FORMAT`], or refuse a newer
+/// one, before anything else in `.teeka/` is read or written. A store with
+/// no `format` file is from before formats were recorded (format 0).
+/// [`Store::open`] calls it; so must anything that reads or writes files
+/// in `.teeka/` without opening the store. With `make`, a workspace with
+/// no store yet gets `.teeka/` and its format now, before the caller
+/// writes anything there; without, checking where there is no store makes
+/// none.
+pub fn upgrade_format(files: &handle::Root, make: bool) -> Result<()> {
+    let rel = format!("{STORE_DIR}/format");
+    let read = |files: &handle::Root| -> Result<u64> {
+        let Some(bytes) = files.read(&rel)? else {
+            return Ok(0);
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let number = text.trim();
+        if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(Error::BadFormat(number.to_string()));
+        }
+        // Too many digits for a u64 is newer than any teeka.
+        Ok(number.parse().unwrap_or(u64::MAX))
+    };
+    let found = read(files)?;
+    if found > u64::from(FORMAT) {
+        return Err(Error::NewerFormat {
+            found,
+            supported: FORMAT,
+        });
+    }
+    if found == u64::from(FORMAT) || (!make && files.metadata(STORE_DIR)?.is_none()) {
+        return Ok(());
+    }
+    // 0 to 1: the layout is unchanged; only the number is recorded. Each
+    // writer writes its own whole file and renames it into place, so two
+    // teeka runs opening the same store at once each leave `1`, never an
+    // empty or half-written file.
+    let tmp = format!(
+        "{STORE_DIR}/.format.{}.{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    );
+    files.create_new(&tmp, format!("{FORMAT}\n").as_bytes(), false)?;
+    if let Err(e) = files.rename(&tmp, &rel) {
+        let _ = files.remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
 }
 
 /// Most pijul-core errors are generic over the transaction type, so they
@@ -280,6 +352,9 @@ impl Store {
                 _ => dir.join(part),
             })?;
         }
+        // Before anything is made or opened in a store teeka may not
+        // understand.
+        upgrade_format(&files, true)?;
         let pristine_dir = dir.join("pristine");
         let changes_dir = dir.join("changes");
         // Made through the handle, so each new folder is synced into its

@@ -362,7 +362,7 @@ fn check(json: bool) -> ExitCode {
         return fail(&e, json);
     }
     match teeka_cli::check::check(Path::new(".")) {
-        Err(e) => fail(&e.into(), json),
+        Err(e) => fail(&e, json),
         Ok(report) if json => {
             let findings: Vec<_> = report
                 .findings
