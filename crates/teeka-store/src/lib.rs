@@ -403,8 +403,12 @@ impl Store {
         let dir = self.root.join(STORE_DIR).join("pristine");
         // Close the old database before deleting it.
         self.pristine = Pristine::new_anon().map_err(pijul)?;
-        std::fs::remove_dir_all(&dir)?;
-        std::fs::create_dir_all(&dir)?;
+        // Through the handle: `.teeka` was checked when the store opened,
+        // and a symlink swapped in since must not take the delete with it.
+        self.files
+            .remove_dir_all(&format!("{STORE_DIR}/pristine"))?;
+        self.files
+            .create_dir_all(&format!("{STORE_DIR}/pristine"))?;
         self.pristine = Pristine::new(dir.join("db")).map_err(pijul)?;
         let log = self.log()?;
         let txn = self.txn()?;
@@ -1616,7 +1620,9 @@ impl Store {
 
 impl Store {
     /// Flush change `hash`'s file, the folder it was renamed into, and
-    /// that folder's entry in `changes/`.
+    /// that folder's entry in `changes/`. Opened by path, like pijul's
+    /// own opens of `changes/` (out of the handle's reach, #10): through a
+    /// swapped `.teeka` it would only flush a file elsewhere.
     fn sync_change(&self, hash: &Hash) -> Result<()> {
         let file = self.changes.filename(hash);
         // Windows flushes only a file opened for writing.

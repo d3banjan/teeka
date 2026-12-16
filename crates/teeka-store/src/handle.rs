@@ -444,6 +444,33 @@ impl Root {
         }
     }
 
+    /// Remove the folder at `rel` and everything in it; nothing there is
+    /// fine. A symlink at `rel` or on the way to it is an error and stays;
+    /// a symlink inside is removed, never followed. Walked here rather
+    /// than with cap-std's `remove_dir_all`, which on Windows deletes by
+    /// absolute path.
+    pub fn remove_dir_all(&self, rel: &str) -> io::Result<()> {
+        let (dir, name) = match self.parent(rel, false) {
+            Ok(found) => found,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        match dir.symlink_metadata(name) {
+            Ok(m) if m.file_type().is_symlink() => return Err(symlink(self.path.join(rel))),
+            Ok(m) if !m.is_dir() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    format!("{} is not a folder", self.path.join(rel).display()),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        }
+        remove_tree(&dir, name.as_ref()).map_err(|e| self.label(&dir, name, rel, e))?;
+        sync_dir(&dir)
+    }
+
     /// The names in the folder at `rel` (`""` for the root itself); empty
     /// if there is no such folder.
     pub fn names(&self, rel: &str) -> io::Result<Vec<String>> {
@@ -500,6 +527,32 @@ fn not_a_file(path: &Path) -> io::Error {
         io::ErrorKind::InvalidInput,
         NotAFileError(path.to_path_buf()),
     )
+}
+
+/// Remove the folder `name` in `dir` and everything in it, each entry
+/// relative to its own folder's handle. A folder swapped for a symlink
+/// is refused by the no-follow open; a symlink inside is unlinked.
+fn remove_tree(dir: &Dir, name: &std::ffi::OsStr) -> io::Result<()> {
+    let sub = match dir.open_dir_nofollow(name) {
+        Ok(sub) => sub,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for entry in sub.entries()? {
+        let entry = entry?;
+        let child = entry.file_name();
+        // The entry's own type: a symlink is never taken for a folder.
+        if entry.file_type()?.is_dir() {
+            remove_tree(&sub, &child)?;
+        } else {
+            sub.remove_file_or_symlink(&child)?;
+        }
+    }
+    drop(sub);
+    match dir.remove_dir(name) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        done => done,
+    }
 }
 
 fn symlink(path: PathBuf) -> io::Error {
