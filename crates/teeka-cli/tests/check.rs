@@ -294,7 +294,7 @@ fn a_newer_plan_that_was_never_applied_does_not_change_the_answer() {
     assert_eq!(breaking(ws.path()), []);
     // The file is gone at the source's HEAD: a warning, not a failure.
     let got: Vec<Problem> = problems(ws.path()).into_iter().map(|p| p.2).collect();
-    assert_eq!(got, [Problem::Changed]);
+    assert_eq!(got, [Problem::Deleted]);
 }
 
 #[test]
@@ -428,12 +428,15 @@ fn lines_and_quotes_of_workspace_notes_are_checked_too() {
 }
 
 #[test]
-fn a_renamed_source_file_counts_as_changed() {
+fn a_renamed_source_file_counts_as_deleted() {
     let (ws, src, _) = imported(&[("docs/plan.md", "Area in `src/geometry.py`.\n")]);
     git(src.path(), &["mv", "src/geometry.py", "src/geo.py"]);
     git(src.path(), &["commit", "-q", "-m", "rename"]);
-    let got: Vec<Problem> = problems(ws.path()).into_iter().map(|p| p.2).collect();
-    assert_eq!(got, [Problem::Changed]);
+    let found = check::check(ws.path()).unwrap().findings;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].problem, Problem::Deleted);
+    assert_eq!(found[0].problem.key(), "deleted");
+    assert!(!found[0].problem.breaks());
 }
 
 #[test]
@@ -891,4 +894,259 @@ fn a_plan_never_applied_does_not_hide_an_import_record() {
     std::fs::remove_file(ws.path().join(".teeka/imports/i1.tsv")).unwrap();
     let err = check::check(ws.path()).unwrap_err();
     assert!(err.contains("i1"), "{err}");
+}
+
+/// Commits each text in turn as `src/geometry.py`, then the findings for
+/// a note citing `cite`.
+fn after_commits(cite: &str, texts: &[&str]) -> Vec<check::Finding> {
+    let note = format!("Area in `{cite}`.\n");
+    let (ws, src, _) = imported(&[("docs/plan.md", note.as_str())]);
+    for (i, text) in texts.iter().enumerate() {
+        write(src.path(), "src/geometry.py", text);
+        git(src.path(), &["commit", "-q", "-am", &format!("c{i}")]);
+    }
+    check::check(ws.path()).unwrap().findings
+}
+
+#[test]
+fn cited_lines_left_alone_are_not_flagged_when_the_file_changes() {
+    // A line appended below, then an edit to the function after them.
+    let found = after_commits(
+        "src/geometry.py:1-2",
+        &[
+            &format!("{CODE}\ndef extra():\n    pass\n"),
+            "def area(r):\n    return 3.14 * r * r\n\ndef unused():\n    return None\n",
+        ],
+    );
+    assert_eq!(found, []);
+}
+
+#[test]
+fn cited_lines_pushed_down_are_moved_not_changed() {
+    let found = after_commits("src/geometry.py:1-2", &[&format!("import math\n\n{CODE}")]);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].problem, Problem::Moved);
+    assert_eq!(
+        found[0].detail,
+        "lines 1-2 of src/geometry.py: now lines 3-4"
+    );
+    assert_eq!(found[0].problem.key(), "moved");
+    assert!(!found[0].problem.breaks());
+}
+
+#[test]
+fn cited_lines_edited_or_deleted_say_so() {
+    let edited = after_commits(
+        "src/geometry.py#L2",
+        &["def area(r):\n    return 3.1416 * r * r\n\ndef unused():\n    pass\n"],
+    );
+    assert_eq!(edited.len(), 1, "{edited:?}");
+    assert_eq!(edited[0].problem, Problem::Changed);
+    assert!(
+        edited[0]
+            .detail
+            .starts_with("line 2 of src/geometry.py: edited"),
+        "{}",
+        edited[0].detail
+    );
+    let deleted = after_commits(
+        "src/geometry.py:4-5",
+        &["def area(r):\n    return 3.14 * r * r\n"],
+    );
+    assert_eq!(deleted.len(), 1, "{deleted:?}");
+    assert_eq!(deleted[0].problem, Problem::Changed);
+    assert_eq!(deleted[0].detail, "lines 4-5 of src/geometry.py: deleted");
+}
+
+#[test]
+fn cited_lines_are_followed_through_every_commit() {
+    // Moved down, then a second copy of the function appears above them:
+    // each commit alone tells the copies apart, the two ends alone do not.
+    let moved = format!("import math\n\n{CODE}");
+    let copied = format!("def area(r):\n    return 3.14 * r * r\n\n{moved}");
+    let found = after_commits("src/geometry.py:1-2", &[&moved, &copied]);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].problem, Problem::Moved);
+    assert_eq!(
+        found[0].detail,
+        "lines 1-2 of src/geometry.py: now lines 6-7"
+    );
+}
+
+#[test]
+fn edits_not_committed_yet_are_seen() {
+    let (ws, src, _) = imported(&[(
+        "docs/plan.md",
+        "Area in `src/geometry.py:1-2`; helper in `src/geometry.py:4-5`.\n",
+    )]);
+    write(
+        src.path(),
+        "src/geometry.py",
+        "def area(r):\n    return 3.14 * r * r\n\ndef unused():\n    return None\n",
+    );
+    let found = check::check(ws.path()).unwrap().findings;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].problem, Problem::Changed);
+    assert_eq!(found[0].reference, "src/geometry.py:4-5");
+    std::fs::remove_file(src.path().join("src/geometry.py")).unwrap();
+    let found = check::check(ws.path()).unwrap().findings;
+    let got: Vec<Problem> = found.iter().map(|f| f.problem).collect();
+    assert_eq!(got, [Problem::Deleted, Problem::Deleted], "{found:?}");
+}
+
+#[test]
+fn text_added_on_a_cited_line_is_an_edit() {
+    for (cite, text) in [
+        (
+            "src/geometry.py:1",
+            CODE.replace("def area(r):", "async def area(r):"),
+        ),
+        (
+            "src/geometry.py:2",
+            CODE.replace("r * r\n", "r * r if r else None\n"),
+        ),
+        (
+            "src/geometry.py:4-5",
+            CODE.replace("    pass\n", "    pass or exit(1)\n"),
+        ),
+    ] {
+        let found = after_commits(cite, &[&text]);
+        assert_eq!(found.len(), 1, "{cite}: {found:?}");
+        assert_eq!(found[0].problem, Problem::Changed, "{cite}");
+        assert!(found[0].detail.contains(": edited"), "{}", found[0].detail);
+    }
+}
+
+#[test]
+fn two_changed_files_of_one_source_are_followed_apart() {
+    let note = "See `src/a.py:2` and `src/b.py:2`.\n";
+    let (ws, src, _) = imported_with(
+        &[("docs/plan.md", note)],
+        &[
+            ("src/a.py", "# header\nsame line\n"),
+            (
+                "src/b.py",
+                "# header\nsame line\nmore\nand more\nlast cited\n",
+            ),
+        ],
+    );
+    write(src.path(), "src/a.py", "# header\nsame line\nx\n");
+    write(
+        src.path(),
+        "src/b.py",
+        "1\n2\n3\n# header\nsame line\nmore\nand more\nlast cited\n",
+    );
+    git(src.path(), &["commit", "-q", "-am", "both"]);
+    let found = check::check(ws.path()).unwrap().findings;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].problem, Problem::Moved);
+    assert_eq!(found[0].detail, "line 2 of src/b.py: now line 5");
+}
+
+#[test]
+fn lines_imported_from_a_merged_branch_are_followed_from_the_merge() {
+    let src = tempfile::tempdir().unwrap();
+    git(src.path(), &["init", "-q", "-b", "main"]);
+    write(src.path(), "src/geometry.py", CODE);
+    write(src.path(), "docs/plan.md", "See `src/geometry.py:6-7`.\n");
+    git(src.path(), &["add", "-A"]);
+    git(src.path(), &["commit", "-q", "-m", "first"]);
+    git(src.path(), &["checkout", "-q", "-b", "feature"]);
+    write(
+        src.path(),
+        "src/geometry.py",
+        &format!("{CODE}def more():\n    return 1\n"),
+    );
+    git(src.path(), &["commit", "-q", "-am", "more"]);
+    // Imported at the feature branch's tip.
+    let ws = tempfile::tempdir().unwrap();
+    import::plan(ws.path(), src.path(), Path::new("research")).unwrap();
+    let plan = import::read_plan(ws.path(), ImportId(1)).unwrap();
+    let done = import::apply(ws.path(), &plan).unwrap();
+    workspace::approve(ws.path(), done.proposal).unwrap();
+    git(src.path(), &["checkout", "-q", "main"]);
+    write(
+        src.path(),
+        "src/geometry.py",
+        &CODE.replace("3.14", "3.1416"),
+    );
+    git(src.path(), &["commit", "-q", "-am", "pi"]);
+    git(
+        src.path(),
+        &["merge", "-q", "--no-ff", "-m", "merge", "feature"],
+    );
+    assert_eq!(problems(ws.path()), []);
+}
+
+#[test]
+fn a_path_that_looks_like_pathspec_magic_is_still_followed() {
+    // As in `cited_lines_are_followed_through_every_commit`: only the walk
+    // through both commits tells the copies apart, so the path must reach
+    // `git rev-list` as a path.
+    let note = "See [m](../:m.py#L1-L2).\n";
+    let (ws, src, _) = imported_with(&[("docs/plan.md", note)], &[(":m.py", CODE)]);
+    let moved = format!("import math\n\n{CODE}");
+    let copied = format!("def area(r):\n    return 3.14 * r * r\n\n{moved}");
+    for (i, text) in [moved, copied].iter().enumerate() {
+        write(src.path(), ":m.py", text);
+        git(src.path(), &["commit", "-q", "-am", &format!("c{i}")]);
+    }
+    let found = check::check(ws.path()).unwrap().findings;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].detail, "lines 1-2 of :m.py: now lines 6-7");
+}
+
+#[test]
+fn a_folder_replaced_by_a_file_counts_as_deleted() {
+    let (ws, src, _) = imported(&[("docs/plan.md", "Area in `src/geometry.py`.\n")]);
+    std::fs::remove_dir_all(src.path().join("src")).unwrap();
+    write(src.path(), "src", "now a file\n");
+    let got: Vec<Problem> = problems(ws.path()).into_iter().map(|p| p.2).collect();
+    assert_eq!(got, [Problem::Deleted]);
+}
+
+#[test]
+fn a_cited_range_ending_on_a_blank_line_is_followed_whole() {
+    // Line 3 of CODE is blank.
+    let tail = format!("{CODE}# tail\n");
+    assert_eq!(after_commits("src/geometry.py:1-3", &[&tail]), []);
+    assert_eq!(after_commits("src/geometry.py:2-3", &[&tail]), []);
+    let moved = after_commits("src/geometry.py:1-3", &[&format!("import math\n\n{CODE}")]);
+    assert_eq!(moved.len(), 1, "{moved:?}");
+    assert_eq!(moved[0].problem, Problem::Moved);
+    assert_eq!(
+        moved[0].detail,
+        "lines 1-3 of src/geometry.py: now lines 3-5"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_commit_that_made_the_file_a_symlink_is_skipped() {
+    let (ws, src, _) = imported(&[("docs/plan.md", "Area in `src/geometry.py:2`.\n")]);
+    let file = src.path().join("src/geometry.py");
+    std::fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink("elsewhere.py", &file).unwrap();
+    git(src.path(), &["commit", "-q", "-am", "link"]);
+    std::fs::remove_file(&file).unwrap();
+    write(src.path(), "src/geometry.py", &format!("{CODE}# tail\n"));
+    git(src.path(), &["commit", "-q", "-am", "back"]);
+    assert_eq!(check::check(ws.path()).unwrap().findings, []);
+}
+
+#[test]
+fn text_on_a_blank_cited_line_is_an_edit() {
+    // Line 3 of CODE is blank; text lands on it.
+    let found = after_commits(
+        "src/geometry.py:1-3",
+        &["def area(r):\n    return 3.14 * r * r\ninjected\ndef unused():\n    pass\n"],
+    );
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].problem, Problem::Changed);
+    let before = after_commits(
+        "src/geometry.py:3-5",
+        &["def area(r):\n    return 3.14 * r * r\ninjected\ndef unused():\n    pass\n"],
+    );
+    assert_eq!(before.len(), 1, "{before:?}");
+    assert_eq!(before[0].problem, Problem::Changed);
 }
