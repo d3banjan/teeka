@@ -1,6 +1,7 @@
 //! The teeka command line. `main.rs` parses arguments; the verbs live here.
 
 pub mod check;
+pub mod edit;
 pub mod import;
 pub mod propose;
 pub mod settings;
