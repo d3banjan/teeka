@@ -165,7 +165,8 @@ wrote 3 files, read-only
 ### `teeka check`
 
 Reads every approved note and checks each citation in it: links and
-wikilinks, cited files and line ranges, commits, and quoted code. Notes that
+wikilinks, cited files and line ranges, commit links, and quoted code.
+A hash counts as a commit only in a commit link. Notes that
 came in by import are also checked against their source at the import
 commit. Missing files, line numbers past the end and links that leave the
 workspace break a citation; unknown commits, drifted quotes and source

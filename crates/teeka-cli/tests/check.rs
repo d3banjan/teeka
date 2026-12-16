@@ -2,8 +2,9 @@
 //! the workspace and, for imported notes, against the source repository
 //! at the commit they were imported from. Read-only, no models. A citation
 //! is a Markdown link, a wikilink, inline code that is wholly a
-//! path (with optional lines) or a commit hash, a fenced block quoting a
-//! file cited just above it, and paths and commits named in prose.
+//! path (with optional lines), a link to a commit of the source, or a
+//! fenced block quoting a file cited just above it. Paths in prose are read;
+//! hashes only as commit links.
 
 use std::path::Path;
 use std::process::Command;
@@ -36,12 +37,19 @@ fn write(dir: &Path, path: &str, text: &str) {
 
 const CODE: &str = "def area(r):\n    return 3.14 * r * r\n\ndef unused():\n    pass\n";
 
+/// The remote every test source has, as commit links name it.
+const REMOTE: &str = "https://github.com/o/r";
+
 /// A source repository with `notes`, plus `src/geometry.py` (cited, not
-/// copied), imported into `research/` and approved. Returns the
-/// workspace, the source and the import commit.
+/// copied), imported into `research/` and approved. Its remote is
+/// [`REMOTE`]. Returns the workspace, the source and the import commit.
 fn imported(notes: &[(&str, &str)]) -> (tempfile::TempDir, tempfile::TempDir, String) {
     let src = tempfile::tempdir().unwrap();
     git(src.path(), &["init", "-q"]);
+    git(
+        src.path(),
+        &["remote", "add", "origin", &format!("{REMOTE}.git")],
+    );
     write(src.path(), "src/geometry.py", CODE);
     write(src.path(), "docs/other.md", "# Other\n");
     for (path, text) in notes {
@@ -70,7 +78,7 @@ fn problems(ws: &Path) -> Vec<(String, usize, Problem, String)> {
 #[test]
 fn a_workspace_whose_references_all_resolve_has_no_problems() {
     let note = "# Plan\n\nSee [the other note](other.md) and `src/geometry.py`.\n\
-                The area is in ../src/geometry.py:2, and [[other]] says more.\n\
+                The area is in `../src/geometry.py:2`, and [[other]] says more.\n\
                 Upstream: https://example.org/x/missing.py\n";
     let (ws, _src, _) = imported(&[("docs/plan.md", note)]);
     assert_eq!(problems(ws.path()), []);
@@ -149,11 +157,17 @@ fn a_line_past_the_end_of_its_file_is_out_of_range() {
 fn a_commit_the_source_does_not_know_is_flagged() {
     let (ws, src, commit) = imported(&[("docs/plan.md", "placeholder\n")]);
     let short = &commit[..9];
-    // A second import of a note citing one real and one made-up commit.
+    // A second import of a note linking one real and one made-up commit
+    // of its source, a commit of another repository, and a bare hash.
     write(
         src.path(),
         "docs/log.md",
-        &format!("Fixed in `{short}`; reverted in `abc1234def`.\n"),
+        &format!(
+            "Fixed in [{short}]({REMOTE}/commit/{short}); reverted in \
+             [abc](https://GitHub.com/o/r/commit/abc1234def#diff).\n\
+             Upstream [x](https://github.com/x/y/commit/abc1234def), \
+             session `abc1234def`.\n"
+        ),
     );
     git(src.path(), &["add", "-A"]);
     git(src.path(), &["commit", "-q", "-m", "log"]);
@@ -171,7 +185,7 @@ fn a_commit_the_source_does_not_know_is_flagged() {
             "again/docs/log.md".into(),
             1,
             Problem::UnknownCommit,
-            "abc1234def".into()
+            "https://GitHub.com/o/r/commit/abc1234def#diff".into()
         )]
     );
 }
@@ -411,7 +425,9 @@ fn warnings_alone_do_not_fail_the_command_and_say_they_are_warnings() {
 }
 
 #[test]
-fn paths_and_commits_named_in_prose_are_read() {
+fn paths_named_in_prose_are_read_and_hashes_are_not() {
+    // A hash in prose is not a commit: session IDs and checksums look the
+    // same. A path in prose is read, as it is how most notes cite.
     let note = "Area in src/geometry.py:40, notes in gone/file.md (see geometry.py).\n\
                 Fixed in commit abc1234def; data at /home/someone/run.csv.\n";
     let (ws, _src, _) = imported(&[("docs/plan.md", note)]);
@@ -424,8 +440,26 @@ fn paths_and_commits_named_in_prose_are_read() {
         [
             (1, Problem::LineOutOfRange, "src/geometry.py:40".into()),
             (1, Problem::Missing, "gone/file.md".into()),
-            (2, Problem::UnknownCommit, "abc1234def".into()),
             (2, Problem::Absolute, "/home/someone/run.csv".into()),
+        ]
+    );
+}
+
+#[test]
+fn a_path_in_prose_split_by_an_escape_is_read_whole() {
+    let (ws, _src, _) = imported(&[(
+        "docs/plan.md",
+        "Gone: docs/gone\\_file.md and docs/a\\_x/other.md here.\n",
+    )]);
+    let got: Vec<(Problem, String)> = problems(ws.path())
+        .into_iter()
+        .map(|p| (p.2, p.3))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (Problem::Missing, "docs/gone_file.md".into()),
+            (Problem::Missing, "docs/a_x/other.md".into()),
         ]
     );
 }
@@ -469,7 +503,7 @@ fn a_link_from_the_root_is_resolved_like_any_other_path() {
 
 #[test]
 fn a_partial_path_that_ends_exactly_one_file_is_found() {
-    let note = "See `shapes/circle.py:2`, `shapes/square.py` and lib/shapes/circle.py:9.\n";
+    let note = "See `shapes/circle.py:2`, `shapes/square.py` and `lib/shapes/circle.py:9`.\n";
     let (ws, _src, _) = imported_with(
         &[("docs/plan.md", note)],
         &[("lib/shapes/circle.py", "r = 1\narea = 3.14\n")],
@@ -537,32 +571,57 @@ fn a_name_in_prose_that_the_source_once_had_is_missing() {
 }
 
 #[test]
-fn a_commit_a_submodule_was_pinned_at_is_known() {
-    let src = tempfile::tempdir().unwrap();
-    git(src.path(), &["init", "-q"]);
-    let pinned = "0123456789abcdef0123456789abcdef01234567";
+fn a_commit_link_is_checked_in_any_link_form_against_any_remote() {
+    let note = "<https://github.com/o/r/commit/abc1234def>\n\n\
+                [gl](https://gitlab.com/g/o/r/-/commit/bcd2345ef0.diff)\n";
+    let (ws, src, _) = imported(&[("docs/plan.md", note)]);
     git(
         src.path(),
-        &[
-            "update-index",
-            "--add",
-            "--cacheinfo",
-            &format!("160000,{pinned},paper"),
-        ],
+        &["remote", "add", "gl", "git@gitlab.com:g/o/r.git"],
     );
+    let got: Vec<(usize, Problem)> = problems(ws.path())
+        .into_iter()
+        .map(|p| (p.1, p.2))
+        .collect();
+    assert_eq!(
+        got,
+        [(1, Problem::UnknownCommit), (3, Problem::UnknownCommit)]
+    );
+}
+
+#[test]
+fn commit_links_are_not_checked_without_a_source_remote_to_match() {
+    // A source with no remote: no link can be said to be into it.
+    let src = tempfile::tempdir().unwrap();
+    git(src.path(), &["init", "-q"]);
     write(
         src.path(),
         "docs/plan.md",
-        "The paper is at `0123456789ab`; nothing at `abcdef1234567`.\n",
+        "[c](https://github.com/o/r/commit/abc1234def)\n",
     );
-    git(src.path(), &["add", "docs/plan.md"]);
-    git(src.path(), &["commit", "-q", "-m", "pin the paper"]);
+    git(src.path(), &["add", "-A"]);
+    git(src.path(), &["commit", "-q", "-m", "first"]);
     let ws = import_repo(src.path());
-    let got: Vec<(Problem, String)> = problems(ws.path())
-        .into_iter()
-        .map(|p| (p.2, p.3))
-        .collect();
-    assert_eq!(got, [(Problem::UnknownCommit, "abcdef1234567".into())]);
+    assert_eq!(problems(ws.path()), []);
+    // A note that came in by propose has no source at all.
+    let from = tempfile::tempdir().unwrap();
+    write(
+        from.path(),
+        "notes/new.md",
+        "[c](https://github.com/o/r/commit/abc1234def)\n",
+    );
+    let p = teeka_cli::propose::propose(ws.path(), "notes", from.path()).unwrap();
+    workspace::approve(ws.path(), p.proposal).unwrap();
+    assert_eq!(problems(ws.path()), []);
+}
+
+#[test]
+fn a_bare_hash_is_not_read_as_a_commit() {
+    // Session IDs and model snapshot hashes look like commits; only a
+    // link says which repository a commit is in.
+    let note = "Session `72e6b23f`, snapshot `6d84c48581ece794365f2b8e9cfb043c68ade9c5`.\n";
+    let (ws, _src, _) = imported(&[("docs/plan.md", note)]);
+    assert_eq!(problems(ws.path()), []);
 }
 
 #[test]
@@ -598,7 +657,7 @@ fn the_import_commit_and_its_history_stay_known_after_a_history_rewrite() {
     write(
         src.path(),
         "docs/log.md",
-        &format!("Started at `{}`.\n", &first[..10]),
+        &format!("Started at [{0}]({REMOTE}/commit/{0}).\n", &first[..10]),
     );
     git(src.path(), &["add", "-A"]);
     git(src.path(), &["commit", "-q", "-m", "log"]);
@@ -615,7 +674,6 @@ fn the_import_commit_and_its_history_stay_known_after_a_history_rewrite() {
         .into_iter()
         .filter(|p| p.0.starts_with("again/"))
         .map(|p| p.2)
-        .filter(|p| p.breaks())
         .collect();
     assert_eq!(got, []);
 }
@@ -639,7 +697,8 @@ fn links_to_the_root_and_any_spelling_of_a_name_resolve() {
 
 #[test]
 fn drifted_quotes_and_unknown_commits_are_warnings() {
-    let note = "Fixed in `abc1234def`. From `src/geometry.py`:\n\n\
+    let note = "Fixed in [abc](https://github.com/o/r/commit/abc1234def). \
+                From `src/geometry.py`:\n\n\
                 ```python\ndef area(r):\n    return 3.0 * r * r\n```\n";
     let (ws, _src, _) = imported(&[("docs/plan.md", note)]);
     let got: Vec<(Problem, bool)> = problems(ws.path())
@@ -686,25 +745,6 @@ fn a_broken_plan_is_skipped_unless_an_import_rests_on_it() {
     std::fs::write(plans.join("i1.tsv"), "garbage\n").unwrap();
     let err = check::check(ws.path()).unwrap_err();
     assert!(err.contains("i1.tsv"), "{err}");
-}
-
-#[test]
-fn a_path_in_prose_split_by_an_escape_is_read_whole() {
-    let (ws, _src, _) = imported(&[(
-        "docs/plan.md",
-        "Gone: docs/gone\\_file.md and docs/a\\_x/other.md here.\n",
-    )]);
-    let got: Vec<(Problem, String)> = problems(ws.path())
-        .into_iter()
-        .map(|p| (p.2, p.3))
-        .collect();
-    assert_eq!(
-        got,
-        [
-            (Problem::Missing, "docs/gone_file.md".into()),
-            (Problem::Missing, "docs/a_x/other.md".into()),
-        ]
-    );
 }
 
 #[test]
