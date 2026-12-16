@@ -36,7 +36,7 @@ use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use teeka_cli::error::Error;
-use teeka_cli::workspace::Start;
+use teeka_cli::workspace::{Start, count_files};
 use teeka_core::anchor::{
     Alignments, Options, Snapshot, Status, TextAnchor, TextPositionSelector, TextQuoteSelector,
     Via, reanchor, reanchor_history,
@@ -91,9 +91,9 @@ fn run() -> Result<(), Error> {
         }
         let at = |e: String| Error::usage(format!("line {}: {e}", n + 1));
         let value: serde_json::Value =
-            serde_json::from_str(&line).map_err(|e| at(e.to_string()))?;
+            serde_json::from_str(&line).map_err(|e| at(json_error(&e)))?;
         if value.get("snapshot").is_some() {
-            let s: Stored = serde_json::from_value(value).map_err(|e| at(e.to_string()))?;
+            let s: Stored = serde_json::from_value(value).map_err(|e| at(json_error(&e)))?;
             cache.forget(&s.snapshot);
             snapshots.insert(s.snapshot.clone(), Snapshot::with_id(s.snapshot, s.text));
             continue;
@@ -106,7 +106,13 @@ fn run() -> Result<(), Error> {
             cache.clear();
             continue;
         }
-        let c: Case = serde_json::from_value(value).map_err(|e| at(e.to_string()))?;
+        let c: Case = serde_json::from_value(value).map_err(|e| {
+            at(format!(
+                "{}; a case holds quote, src_start, src_end, and text or history \
+                 (prefix, suffix and copies optional)",
+                json_error(&e)
+            ))
+        })?;
         let a = TextAnchor {
             source: String::new(),
             quote: TextQuoteSelector {
@@ -152,6 +158,18 @@ fn run() -> Result<(), Error> {
     Ok(())
 }
 
+/// What is wrong with a line that is not the JSON it should be, without
+/// serde's own position (`at line 1 column 15`), which counts within the
+/// line, not the stream.
+fn json_error(e: &serde_json::Error) -> String {
+    let position = format!(" at line {} column {}", e.line(), e.column());
+    let what = match e.classify() {
+        serde_json::error::Category::Data => e.to_string(),
+        _ => "not valid JSON".to_string(),
+    };
+    what.strip_suffix(&position).unwrap_or(&what).to_string()
+}
+
 const USAGE: &str = "usage:
   teeka reanchor < cases.jsonl > answers.jsonl
   teeka import plan SOURCE --into DIR
@@ -190,13 +208,13 @@ fn import(args: &[&str]) -> Result<(), Error> {
             let count = |a| plan.rows.iter().filter(|r| r.action == a).count();
             let commit = plan.source.commit.as_deref().unwrap_or("-");
             println!(
-                "{}: {} copy, {} cite, {} review (source {}, {} files modified)",
+                "{}: {} copy, {} cite, {} review (source {}, {} modified)",
                 plan.id,
                 count(import::Action::Copy),
                 count(import::Action::Cite),
                 count(import::Action::Review),
                 &commit[..commit.len().min(7)],
-                plan.source.modified.len(),
+                count_files(plan.source.modified.len()),
             );
             println!(
                 "wrote .teeka/imports/{}.tsv; settle the review rows, then apply",
@@ -213,18 +231,16 @@ fn import(args: &[&str]) -> Result<(), Error> {
             let plan = import::read_plan(workspace, id)?;
             let done = import::apply(workspace, &plan)?;
             println!(
-                "opened {} \"{}\": {} files and SOURCE.md",
+                "opened {} \"{}\": {} and SOURCE.md",
                 done.proposal,
                 Store::open(workspace)
                     .and_then(|s| s.proposal(done.proposal))
                     .map(|p| p.intent)
                     .unwrap_or_default(),
-                done.copied
+                count_files(done.copied)
             );
-            println!(
-                "next: teeka approve {}; then run marking when ready",
-                done.proposal
-            );
+            let p = done.proposal;
+            println!("next: teeka show {p}, then teeka approve {p} or teeka deny {p}");
         }
         _ => return Err(Error::usage(USAGE)),
     }
@@ -646,7 +662,10 @@ fn approve(p: &str) -> Result<(), Error> {
     let id = proposal_id(p)?;
     here(Start::Refused)?;
     let written = teeka_cli::workspace::approve(Path::new("."), id)?;
-    println!("approved {id}; wrote {} files, read-only", written.len());
+    println!(
+        "approved {id}; wrote {}, read-only",
+        count_files(written.len())
+    );
     Ok(())
 }
 
@@ -663,7 +682,7 @@ fn deny(p: &str) -> Result<(), Error> {
 fn write() -> Result<(), Error> {
     here(Start::Refused)?;
     let written = teeka_cli::workspace::write(Path::new("."))?;
-    println!("wrote {} files, read-only", written.len());
+    println!("wrote {}, read-only", count_files(written.len()));
     Ok(())
 }
 

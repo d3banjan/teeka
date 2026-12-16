@@ -70,7 +70,7 @@ $ $EDITOR .teeka/imports/i1.tsv    # set each review row to copy or cite
 
 $ teeka import apply i1
 opened p1 "Import research-notes@3f1c2ab": 803 files and SOURCE.md
-next: teeka approve p1; then run marking when ready
+next: teeka show p1, then teeka approve p1 or teeka deny p1
 
 $ teeka approve p1
 approved p1; wrote 804 files, read-only
@@ -80,7 +80,7 @@ opened p2 "Mark paper A": 0 new, 1 changed
 next: teeka approve p2 or teeka deny p2
 
 $ teeka approve p2
-approved p2; wrote 1 files, read-only
+approved p2; wrote 1 file, read-only
 ```
 
 ## Commands
@@ -116,7 +116,7 @@ teeka: i1: 50 rows still to review; set each to copy or cite
 $ $EDITOR .teeka/imports/i1.tsv
 $ teeka import apply i1
 opened p1 "Import research-notes@3f1c2ab": 803 files and SOURCE.md
-next: teeka approve p1; then run marking when ready
+next: teeka show p1, then teeka approve p1 or teeka deny p1
 ```
 
 Details: [docs/import.md](docs/import.md).

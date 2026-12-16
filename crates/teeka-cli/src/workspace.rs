@@ -223,8 +223,8 @@ pub fn write(workspace: &Path) -> Result<Vec<String>, Error> {
         return Ok(written);
     }
     Err(Error::from(format!(
-        "wrote {} files; could not write {}:\n{}",
-        written.len(),
+        "wrote {}; could not write {}:\n{}",
+        count_files(written.len()),
         failed.len(),
         failed.join("\n")
     )))
@@ -384,5 +384,13 @@ fn shell_quoted(s: &str) -> String {
         s.to_string()
     } else {
         format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+/// `n` files, as a person would write it.
+pub fn count_files(n: usize) -> String {
+    match n {
+        1 => "1 file".to_string(),
+        n => format!("{n} files"),
     }
 }

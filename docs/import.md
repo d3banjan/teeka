@@ -60,7 +60,7 @@ wrote .teeka/imports/i1.tsv; settle the review rows, then apply
 
 $ teeka import apply i1
 opened p7 "Import research-notes@3f1c2ab": 803 files and SOURCE.md
-next: teeka approve p7; then run marking when ready
+next: teeka show p7, then teeka approve p7 or teeka deny p7
 ```
 
 ## Plan file
