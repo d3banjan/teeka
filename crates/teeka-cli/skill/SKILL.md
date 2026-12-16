@@ -94,7 +94,9 @@ only when they ask you to.
 Run `teeka check --json` after a proposal is approved, after the sources
 it cites change, and before you build on a note. It exits 1 when a
 citation is broken. When you find one, propose a fix to the note: point
-it at where the source is now, or say that the claim no longer holds.
+it at where the source is now, or say that the claim no longer holds. It
+exits 5 when it could not read a source a note was imported from: the
+citations into it went unchecked, so do not read that as all clear.
 
 ## When something looks wrong
 
@@ -124,7 +126,7 @@ flag, yours or another's, unless the person tells you to.
 | 2 | bad arguments | fix the command |
 | 3 | not found | look it up (`teeka status`) |
 | 4 | refused: the workspace, or what you gave teeka, blocks it | do what the message says, or run the command on the `next:` line |
-| 5 | failed (I/O, a damaged store) | stop and report the message to the person |
+| 5 | failed (I/O, a damaged store, a source `teeka check` cannot read) | stop and report the message to the person |
 
 An error is a `teeka: ...` line on stderr, followed by `next: <command>`
 when there is a command to run next. `next:` is a suggestion: when it

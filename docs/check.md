@@ -176,8 +176,13 @@ read at HEAD.
 The exit code is 1 when any citation breaks, 0 when there are only warnings
 or nothing to report, and that of the error's class when the check could not
 run (see [Exit codes](../README.md#exit-codes)). A source that
-cannot be read here (moved, or not a git repository) is named on stderr;
-citations into it that the workspace cannot answer are not checked.
+cannot be read here (moved, or not a git repository) is named on stderr,
+and citations into it that the workspace cannot answer are not checked.
+The check still reports what it found and exits 1 if a citation broke;
+otherwise it exits 5, since an unchecked source is not a pass.
+With `--json` the report on stdout lists such sources under `unchecked`
+and unreadable flag files under `unreadable_flags`; stderr carries an error
+object only when the exit is 5.
 
 ```mermaid
 flowchart LR

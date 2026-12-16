@@ -286,6 +286,88 @@ fn a_source_that_cannot_be_read_leaves_its_citations_unchecked() {
 }
 
 #[test]
+fn an_unchecked_source_is_not_a_pass_but_a_broken_citation_still_exits_1() {
+    let (ws, src, _) = imported(&[("docs/plan.md", "Uses `src/geometry.py`.\n")]);
+    let src_path = src.path().to_path_buf();
+    drop(src);
+    let check = || {
+        Command::new(env!("CARGO_BIN_EXE_teeka"))
+            .arg("check")
+            .current_dir(ws.path())
+            .output()
+            .unwrap()
+    };
+    let unread = format!(
+        "teeka: source {} could not be read; references into it were not checked\n",
+        src_path.display()
+    );
+    // Nothing found, but the source's citations went unchecked: not 0.
+    let out = check();
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+    assert_eq!(out.stdout, b"");
+    assert_eq!(String::from_utf8_lossy(&out.stderr), unread);
+    // A note of the workspace's own, which the check can still answer,
+    // with a broken citation: 1 says what to fix, and the source is
+    // still named.
+    let from = tempfile::tempdir().unwrap();
+    write(from.path(), "mine.md", "See [gone](gone.md).\n");
+    let p = teeka_cli::propose::propose(ws.path(), "Mine", from.path())
+        .unwrap()
+        .proposal;
+    workspace::approve(ws.path(), p).unwrap();
+    let out = check();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "mine.md:1: missing: gone.md\n"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stderr), unread);
+}
+
+#[test]
+fn an_unreadable_flag_with_an_unchecked_source_exits_1_in_both_forms() {
+    let (ws, src, _) = imported(&[("docs/plan.md", "Uses `src/geometry.py`.\n")]);
+    let src_path = src.path().to_path_buf();
+    drop(src);
+    let flags = ws.path().join(".teeka/flags");
+    std::fs::create_dir_all(&flags).unwrap();
+    std::fs::write(flags.join("f0123456789.json"), "garbage").unwrap();
+    let check = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_teeka"))
+            .arg("check")
+            .args(args)
+            .current_dir(ws.path())
+            .output()
+            .unwrap()
+    };
+    // The unreadable flag may have been a blocker: 1, and both are named.
+    let out = check(&[]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        format!(
+            "teeka: flag file .teeka/flags/f0123456789.json could not be read; left out\n\
+             teeka: source {} could not be read; references into it were not checked\n",
+            src_path.display()
+        )
+    );
+    // With --json the report on stdout lists both, and stderr is not a
+    // second account that disagrees with the exit code.
+    let out = check(&["--json"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        report["unreadable_flags"],
+        serde_json::json!([".teeka/flags/f0123456789.json"])
+    );
+    assert_eq!(
+        report["unchecked"],
+        serde_json::json!([src_path.display().to_string()])
+    );
+}
+
+#[test]
 fn a_newer_plan_that_was_never_applied_does_not_change_the_answer() {
     let (ws, src, _) = imported(&[("docs/plan.md", "Uses `src/geometry.py:2`.\n")]);
     std::fs::remove_file(src.path().join("src/geometry.py")).unwrap();

@@ -241,7 +241,9 @@ commit. Missing files, line numbers past the end and links that leave the
 workspace break a citation; unknown commits, drifted quotes and source
 files changed since the import are warnings. It exits 1 if any citation
 breaks, 0 if there are only warnings, and with its error's code (below) if
-it could not run. It never writes anything.
+it could not run. If it cannot read a source, it names the source and,
+unless a citation broke (1), exits 5: unchecked is not a pass. It never
+writes anything.
 
 ```text
 $ teeka check
@@ -361,7 +363,7 @@ when the program reading its output closes the pipe.)
 | 2 | bad arguments | fix the call |
 | 3 | not found: a proposal, import plan, file or folder | look it up (`teeka status` lists open proposals) |
 | 4 | refused: the workspace, or what you gave teeka, blocks it; the message says if part of it already happened | run the command on the `next:` line, or fix what the message names |
-| 5 | failed: I/O, or a store teeka cannot read | stop and report |
+| 5 | failed: I/O, a store teeka cannot read, or a source `teeka check` cannot read | stop and report |
 
 ### `--json`
 

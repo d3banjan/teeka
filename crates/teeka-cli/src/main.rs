@@ -370,8 +370,7 @@ fn check(json: bool) -> ExitCode {
                     "unreadable_flags": report.unreadable_flags,
                 })
             );
-            unreadable_flags(&report.unreadable_flags);
-            broken(&report)
+            outcome(&report, json)
         }
         Ok(report) => {
             for f in &report.findings {
@@ -389,13 +388,8 @@ fn check(json: bool) -> ExitCode {
                     f.reference
                 );
             }
-            for s in &report.unchecked {
-                eprintln!(
-                    "teeka: source {s} could not be read; references into it were not checked"
-                );
-            }
             unreadable_flags(&report.unreadable_flags);
-            broken(&report)
+            outcome(&report, json)
         }
     }
 }
@@ -600,12 +594,34 @@ fn list_flags(path: Option<&str>, json: bool) -> Result<(), Error> {
     Ok(())
 }
 
-/// 1 if any citation in `report` is broken or a flag file unreadable,
-/// else 0.
-fn broken(report: &teeka_cli::check::Report) -> ExitCode {
-    // A flag file that cannot be read may have been a blocker.
-    if report.findings.iter().any(|f| f.problem.breaks()) || !report.unreadable_flags.is_empty() {
+/// How a check that ran ends: 1 if any citation is broken or a flag file
+/// is unreadable (it may have been a blocker), whatever else; else 5 if
+/// a source could not be read, since the citations into it went
+/// unchecked and that is not a pass; else 0. A source it could not read
+/// is named on stderr either way.
+fn outcome(report: &teeka_cli::check::Report, json: bool) -> ExitCode {
+    let breaks =
+        report.findings.iter().any(|f| f.problem.breaks()) || !report.unreadable_flags.is_empty();
+    let unread: Vec<String> = report
+        .unchecked
+        .iter()
+        .map(|s| format!("source {s} could not be read; references into it were not checked"))
+        .collect();
+    if json {
+        // The report on stdout already lists both; stderr carries an
+        // error object only when it is what the exit code says.
+        if !breaks && !unread.is_empty() {
+            return fail(&Error::from(unread.join("\n")), true);
+        }
+    } else {
+        for line in &unread {
+            eprintln!("teeka: {}", one_line(line));
+        }
+    }
+    if breaks {
         ExitCode::FAILURE
+    } else if !unread.is_empty() {
+        ExitCode::from(teeka_cli::error::Class::Failed.exit_code())
     } else {
         ExitCode::SUCCESS
     }
