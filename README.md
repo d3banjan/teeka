@@ -308,6 +308,8 @@ Datasets, method and all numbers: [docs/benchmarks.md](docs/benchmarks.md).
   re-anchoring algorithm
 - [docs/teeka-store-spec.md](docs/teeka-store-spec.md): store design and
   build order
+- [docs/release-checklist.md](docs/release-checklist.md): what every
+  release must pass, and the v0.1 scope
 
 ## Develop
 
