@@ -28,23 +28,40 @@ annotation tools such as Hypothesis use.
   scored (3 fetch failures, 1 quote with two copies that every anchorer
   must guess).
 
+Unseen first: 200 more Wikipedia articles (24,993 cases) that share no page
+with the set the anchorers were developed on, with no gold corrections.
+
+| Anchorer (unseen set) | Exact re-anchor | Silent wrong anchors | Flags on unchanged text |
+| --- | --- | --- | --- |
+| `teeka reanchor`, search only | 0.888 | 135 | 6 |
+| `teeka reanchor` with history (every revision) | 0.907 | 4 | 461 |
+| `teeka reanchor` with two snapshots | 0.872 | 14 | 755 |
+
+The set the anchorers were developed on (26,391 cases):
+
 | Anchorer | Wikipedia exact re-anchor | Silent wrong anchors | Flags on unchanged text | Magic Markup (of 90) |
 | --- | --- | --- | --- | --- |
 | Exact string match | 0.805 | not measured | not measured | 68 |
 | Fuzzy (diff-match-patch) | 0.839 | not measured | not measured | 72 |
-| `teeka reanchor` today | 0.877 | 80 | 4 | 76 |
-| Line IDs + diff + context (prototype) | 0.903 | 15 | 488 | 73 |
+| `teeka reanchor`, search only | 0.877 | 80 | 4 | 76 |
+| `teeka reanchor` with history (every revision) | 0.897 | 16 | 496 | not scored |
+| `teeka reanchor` with two snapshots | 0.863 | 23 | 764 | not scored |
 
 - A *silent wrong anchor* is an answer that is not flagged but points at the
   wrong place or at deleted text. It is the costly error: a flag costs a
   reviewer a look, a silent error goes unnoticed. 80 of 26,391 is 0.3%.
-- The prototype row is not in teeka yet. It carries a span through the
-  document's permanent line IDs and the diff between versions, and checks the
-  stored context. It cuts silent errors from 80 to 15 for about 480 more
-  flags. Most of the 15 left are quirks of the gold labels; about 4 are real
-  (URL fragments repeated across citations).
-- Exact match, fuzzy and `teeka reanchor` all pass the 20 change fixtures,
-  and so does the prototype.
+- *With history* is `teeka reanchor` given the older snapshots
+  ([reanchor.md](reanchor.md), "With history"), which is what `teeka check`
+  uses for cited lines. It carries the span through the diff of every
+  revision and answers silently only when a context search agrees. It cuts
+  silent errors from 135 to 4 on the unseen set, for about 450 more flags.
+  The 4 left, and 3 of the 16 on the development set, look like quirks of
+  the gold labels (a copy of a reference URL, a sentence that moved).
+- The history rows are the binary built from this code (scored 16 Dec 2026). The Python
+  prototype it ports scored 5 / 496 / 0.909 unseen and 15 / 488 / 0.903 on
+  the development set; the port's diffs break ties a little differently.
+- Exact match, fuzzy and search-only `teeka reanchor` all pass the 20 change
+  fixtures; the prototype of the history mode did too.
 - On Magic Markup, the paper's GPT-4 re-tagger scores 79, but it reads both
   whole files; the anchorers here see only the selector.
 - The baselines were scored before 28 Wikipedia gold labels were corrected
