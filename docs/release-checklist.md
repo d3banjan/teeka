@@ -131,6 +131,13 @@ proposals, and checks that what they cite still holds.
   into teeka and used by `teeka check`, then scored as the shipped binary
   on the tuned and the unseen Wikipedia sets (Debanjan, 16 Dec). The
   README table then has no prototype row.
+- [ ] `teeka flag` ([PR 29](https://github.com/d3banjan/teeka/pull/29)): a
+  person or a coding agent pins a free-text flag on a cited span (it may
+  be wrong, needs an update, or deserves less trust), with its evidence.
+  Flags stack like sticky notes and gather agreement until the claim is
+  updated through a proposal; `teeka check` shows them on the span and on
+  the notes that rest on it (Debanjan, 16 Dec). Triage by a local model
+  comes later.
 - [ ] `examples/notes/`: the runnable five-minute demo the README test uses.
 - [ ] The lean-mining case study, as a transcript in the launch post: what
   teeka found in a project its author had stopped trusting.
@@ -165,6 +172,12 @@ What worked: the build (1 min 28 s), `import plan`, the refusal while
 `review` rows are left, `import apply`, `show`, `approve` (files written
 read-only), `propose`, `edit` with no change, `check` flagging a cited file
 changed since the import.
+
+Who fixes each: 1, 2 and 11 the agent-ready CLI work
+([PR 25](https://github.com/d3banjan/teeka/pull/25)); 4, 8 and 9 the
+anchorer port; 3, 6, 7, 10 and 13
+[PR 27](https://github.com/d3banjan/teeka/pull/27); 5 packaging; 12 still
+needs a design (where a source is found on another machine).
 
 Sharp edges, each a v0.1 must-fix. Items 7 to 13 came from a second pass
 by a reviewer on the same build; 7, 8, 10 and 11 were reproduced.
