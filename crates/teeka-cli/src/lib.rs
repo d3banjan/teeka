@@ -3,6 +3,7 @@
 pub mod check;
 pub mod edit;
 pub mod error;
+pub mod flag;
 pub mod import;
 pub mod install;
 pub mod propose;
