@@ -2,7 +2,8 @@
 //! `teeka import`: see [`teeka_cli::import`]; `teeka approve`,
 //! `teeka deny`, `teeka write` and `teeka status`: see
 //! [`teeka_cli::workspace`]; `teeka edit`: see [`teeka_cli::edit`];
-//! `teeka show`: see [`teeka_cli::show`];
+//! `teeka show`: see [`teeka_cli::show`]; `teeka install`: see
+//! [`teeka_cli::install`];
 //! `teeka settings`: see [`teeka_cli::settings`].
 //!
 //! Input line (field names follow teeka-bench's `spans.jsonl`):
@@ -111,6 +112,8 @@ const USAGE: &str = "usage:
   teeka settings set KEY VALUE -m WHY
   teeka settings unset KEY -m WHY
   teeka settings history KEY
+  teeka install --project [--agents-md]
+  teeka install --user
   teeka tune (not implemented yet)";
 
 /// `teeka import ...`, run in the current directory as the workspace.
@@ -547,6 +550,61 @@ fn settings(args: &[&str]) -> Result<(), Error> {
     Ok(())
 }
 
+/// `teeka install`: `--project` or `--user`, and `--agents-md` with
+/// `--project`, each once, in any order.
+fn install(args: &[&str]) -> Result<(), Error> {
+    use teeka_cli::install::Outcome;
+    const HOW: &str = "say where to install: teeka install --project (this folder, \
+                       to commit with it) or teeka install --user (your home folder)";
+    let mut seen = std::collections::HashSet::new();
+    for a in args {
+        if !["--project", "--user", "--agents-md"].contains(a) {
+            return Err(Error::usage(format!("{a}: not an install option; {HOW}")));
+        }
+        if !seen.insert(*a) {
+            return Err(Error::usage(format!("give {a} once")));
+        }
+    }
+    let (base, shown) = match (seen.contains("--project"), seen.contains("--user")) {
+        (true, false) => (std::path::PathBuf::from("."), ""),
+        (false, true) if seen.contains("--agents-md") => {
+            return Err(Error::usage(
+                "--agents-md is for --project: AGENTS.md is read in a project",
+            ));
+        }
+        (false, true) => {
+            let (var, home) = ["HOME", "USERPROFILE"]
+                .into_iter()
+                .find_map(|v| {
+                    std::env::var_os(v)
+                        .filter(|h| !h.is_empty())
+                        .map(|h| (v, h))
+                })
+                .unwrap_or(("HOME", Default::default()));
+            let home = std::path::PathBuf::from(home);
+            // A relative one would install into the current folder while
+            // saying `~/`.
+            if !home.is_absolute() {
+                return Err(Error::from(format!(
+                    "no usable home folder: {var} is {:?}; set it, or use --project",
+                    home.display().to_string()
+                )));
+            }
+            (home, "~/")
+        }
+        _ => return Err(Error::usage(HOW)),
+    };
+    for done in teeka_cli::install::install(&base, seen.contains("--agents-md"))? {
+        let what = match done.outcome {
+            Outcome::Wrote => "wrote",
+            Outcome::Updated => "updated",
+            Outcome::Unchanged => "unchanged",
+        };
+        println!("{what} {shown}{} ({})", done.path, done.agents);
+    }
+    Ok(())
+}
+
 /// Report `e` on stderr: its message, then the command to run next if
 /// there is one; with `json`, as one JSON object. Returns its class's
 /// exit code.
@@ -621,6 +679,7 @@ fn main() -> ExitCode {
         ["write"] => write(),
         ["status"] => status(json),
         ["settings", rest @ ..] => settings(rest),
+        ["install", rest @ ..] => install(rest),
         // Scaffolding: #13 refits tuned settings from logged cases here.
         ["tune"] => Err(Error::from(
             "teeka tune is not implemented yet (d3banjan/teeka#13)",
