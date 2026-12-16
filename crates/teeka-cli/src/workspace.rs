@@ -316,3 +316,73 @@ fn create_read_only(
 fn remove_temp(files: &Root, tmp: &str) {
     let _ = files.remove_file(tmp);
 }
+
+/// Whether a command may make the folder it runs in a new workspace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Start {
+    /// It writes a proposal or a setting: the first one makes the folder
+    /// a workspace.
+    Allowed,
+    /// It reads or acts on what a workspace already holds.
+    Refused,
+}
+
+/// Check that a command can run in `dir` before it opens the store, which
+/// would make `dir` a workspace. A folder inside another workspace is
+/// refused, naming the workspace to run from: run there, the command would
+/// see an empty workspace of its own and report all in order. A folder
+/// that is no workspace is refused too, unless `start` allows making one.
+///
+/// A folder above is a workspace if its `.teeka/` holds anything, so a
+/// stray empty `.teeka/` does not lock every folder below it.
+pub fn locate(dir: &Path, start: Start) -> Result<(), Error> {
+    let store = |d: &Path| d.join(teeka_store::STORE_DIR);
+    let is_dir = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+    // A `.teeka/` that cannot be listed counts as a store: guessing it
+    // empty would let a second workspace start inside the first.
+    let holds_store = |d: &Path| {
+        is_dir(&store(d))
+            && std::fs::read_dir(store(d)).map_or(true, |mut entries| entries.next().is_some())
+    };
+    if let Ok(m) = std::fs::symlink_metadata(store(dir))
+        && !m.is_dir()
+    {
+        return Err(Error::refused(
+            ".teeka is not a folder (a file or a symlink); teeka keeps its store \
+             in a .teeka/ folder of the workspace itself",
+        ));
+    }
+    let here = dir
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    if let Some(above) = here.ancestors().skip(1).find(|a| holds_store(a)) {
+        return Err(Error::refused(format!(
+            "this folder is inside the teeka workspace {0}; run teeka from there \
+             (if {0} is not a workspace, remove its .teeka/)",
+            above.display()
+        ))
+        .next(format!("cd {}", shell_quoted(&above.display().to_string()))));
+    }
+    if is_dir(&store(dir)) {
+        return Ok(());
+    }
+    match start {
+        Start::Allowed => Ok(()),
+        Start::Refused => Err(Error::not_found(
+            "no teeka workspace here: this folder has no .teeka/",
+        )
+        .next("teeka import plan SOURCE --into DIR")),
+    }
+}
+
+/// `s` as one shell word: as is if it is plain, else in single quotes.
+fn shell_quoted(s: &str) -> String {
+    let plain = !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+,:@%".contains(c));
+    if plain {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}

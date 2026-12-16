@@ -52,8 +52,12 @@ teeka install --user       # every repository on this machine
 ```
 
 Run every command from the workspace folder: the folder that holds your
-notes and teeka's store, `.teeka/`. The first teeka command run in a folder
-makes it a workspace, so check where you are before you run one.
+notes and teeka's store, `.teeka/`. Only `import plan`, `propose`,
+`edit -m` and `settings set` or `unset` make a folder a workspace.
+`settings show`, `get` and `history` outside one show the defaults and
+make nothing; the other workspace commands, run outside one, say so and
+exit 3. Run in a folder inside a workspace, they are refused (exit 4) and
+name the workspace to run from.
 
 ## Quick start
 
