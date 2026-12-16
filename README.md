@@ -228,7 +228,10 @@ wrote 3 files, read-only
 Reads every approved note and checks each citation in it: links and
 wikilinks, cited files and line ranges, commit links, and code blocks that
 name the file they quote (```` ```py quote=src/a.py ````).
-A hash counts as a commit only in a commit link. Notes that
+A hash counts as a commit only in a commit link. In a
+workspace inside a git repository, every note not imported is also
+checked against that repository: at HEAD, then its uncommitted files, with
+lines read from the working copy. Notes that
 came in by import are also checked against their source at the import
 commit. Missing files, line numbers past the end and links that leave the
 workspace break a citation; unknown commits, drifted quotes and source
@@ -357,8 +360,8 @@ $ teeka show p3 --json
 A file's `state` is `unwritten`, `changed_outside` or `missing`; a
 file's `kind` is `added` or `changed`; a finding's `problem` is
 `missing`, `absolute`, `outside`, `line_out_of_range`, `unknown_commit`,
-`changed`, `moved`, `deleted`, `untracked`, `added_later` or
-`drifted_quote`, and `breaks`
+`changed`, `moved`, `deleted`, `untracked`, `added_later`,
+`drifted_quote` or `ignored`, and `breaks`
 says whether it fails the check. With `--json`, an error is one JSON
 object on stderr:
 
