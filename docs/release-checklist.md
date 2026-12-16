@@ -127,6 +127,10 @@ proposals, and checks that what they cite still holds.
 - [ ] Store format version and the upgrade test (gate item 3), in place
   before the first workspace exists in the wild.
 - [ ] The sharp edges found in the fresh-machine run below are fixed.
+- [ ] The benchmark-winning anchorer (line IDs + diff + context) ported
+  into teeka and used by `teeka check`, then scored as the shipped binary
+  on the tuned and the unseen Wikipedia sets (Debanjan, 16 Dec). The
+  README table then has no prototype row.
 - [ ] `examples/notes/`: the runnable five-minute demo the README test uses.
 - [ ] The lean-mining case study, as a transcript in the launch post: what
   teeka found in a project its author had stopped trusting.
@@ -137,9 +141,6 @@ proposals, and checks that what they cite still holds.
 
 ### Decided by Debanjan before the cut
 
-- [ ] Port the benchmark-winning anchorer (line IDs + diff + context) into
-  teeka for v0.1, or ship v0.1 with today's anchorer and its own numbers,
-  with the prototype moved to `docs/benchmarks.md` as what comes next.
 - [ ] PDF adapter in v0.1 or later.
 
 ### Out of v0.1
