@@ -6,7 +6,7 @@
 //! Notes are read with a Markdown parser. A citation is a link or image,
 //! a wikilink, inline code that is wholly a path (with optional lines), a
 //! link to a commit of the source repository, or a fenced block that
-//! quotes a file cited just above it. A path named
+//! names the file it quotes (` ```py quote=src/a.py `). A path named
 //! in prose is read too (a bare name that no file has, or had, is not
 //! reported); a hash is a commit only in a commit link.
 
@@ -63,9 +63,8 @@ impl Problem {
     }
 
     /// Whether the reference is broken, as opposed to a warning. Unknown
-    /// commits and drifted quotes warn: a commit can be in the remote and
-    /// not in this clone, and a block a plan prescribes looks like a quote
-    /// to a deterministic check.
+    /// commits warn because a commit can be in the remote and not in this
+    /// clone; drifted quotes warn too.
     pub fn breaks(self) -> bool {
         matches!(
             self,
@@ -105,21 +104,15 @@ const EXTENSIONS: &[&str] = &[
     "ipynb", "tex", "bib",
 ];
 
-/// How many lines above a fenced block a file citation may sit for the
-/// block to count as quoting it.
-const QUOTE_WINDOW: usize = 3;
-
 /// A file's text, as far as the checks need it.
 struct Text {
-    count: usize,
-    /// Its lines, trimmed.
-    lines: HashSet<String>,
+    /// Its lines, trimmed, in order.
+    lines: Vec<String>,
 }
 
 impl Text {
     fn new(text: &str) -> Text {
         Text {
-            count: text.lines().count(),
             lines: text.lines().map(|l| l.trim().to_string()).collect(),
         }
     }
@@ -327,7 +320,6 @@ impl Import {
 }
 
 /// Where a citation leads.
-#[derive(Clone, Debug)]
 enum Target {
     /// A workspace file (or folder).
     Workspace(String),
@@ -619,7 +611,8 @@ fn parent(p: &str) -> &str {
 enum Kind {
     /// A Markdown link or image.
     Link,
-    /// Inline code that is a path.
+    /// Inline code that is a path, or the file a block quotes: a bare
+    /// name or partial path may end a longer one.
     Code,
     /// A path-shaped word in prose: a guess, so a bare name that no file
     /// has is not reported.
@@ -741,11 +734,11 @@ impl Checker<'_> {
             .collect();
         let line_of = |at: usize| starts.partition_point(|&s| s <= at);
         let mut out = Vec::new();
-        // Files cited in the last few lines, for the fenced blocks below.
-        let mut recent: Vec<(usize, Target)> = Vec::new();
-        let mut block: Option<(usize, bool, String)> = None;
+        // The open quoting block: its line, the file it quotes, its text.
+        let mut block: Option<(usize, String, String)> = None;
         let mut in_link = 0usize;
         let mut in_meta = false;
+        let mut in_code = false;
         let options = Options::ENABLE_WIKILINKS
             | Options::ENABLE_TABLES
             | Options::ENABLE_FOOTNOTES
@@ -821,7 +814,7 @@ impl Checker<'_> {
                                     Kind::Link,
                                     &mut import,
                                     n,
-                                    &mut recent,
+                                    None,
                                 ));
                             } else if is_absolute(&dest_url) {
                                 out.push(finding(
@@ -845,29 +838,25 @@ impl Checker<'_> {
                             "names one machine's files".into(),
                         ));
                     } else if let Some(cite) = code_cite(code) {
-                        out.extend(self.cite(
-                            note,
-                            code,
-                            cite,
-                            Kind::Code,
-                            &mut import,
-                            n,
-                            &mut recent,
-                        ));
+                        out.extend(self.cite(note, code, cite, Kind::Code, &mut import, n, None));
                     }
                 }
                 Event::Start(Tag::CodeBlock(kind)) => {
-                    // Only a fenced block can be a quote; an indented one is
-                    // an example, not a quote.
-                    let fenced = matches!(kind, CodeBlockKind::Fenced(_));
-                    block = Some((n, fenced, String::new()));
+                    in_code = true;
+                    // Only a fenced block can say what it quotes.
+                    block = match kind {
+                        CodeBlockKind::Fenced(info) => {
+                            quote_of(&info).map(|q| (n, q.to_string(), String::new()))
+                        }
+                        CodeBlockKind::Indented => None,
+                    };
                 }
                 Event::Start(Tag::MetadataBlock(_)) => in_meta = true,
                 Event::End(TagEnd::MetadataBlock(_)) => in_meta = false,
                 Event::Text(t) => {
                     if let Some((_, _, body)) = block.as_mut() {
                         body.push_str(&t);
-                    } else if in_link == 0 && !in_meta && block.is_none() {
+                    } else if in_link == 0 && !in_meta && !in_code {
                         // Paths only: a hash in prose is not a commit.
                         for word in prose_words(&t) {
                             let Some(cite) = prose_cite(word) else {
@@ -887,17 +876,45 @@ impl Checker<'_> {
                                     Kind::Prose,
                                     &mut import,
                                     n,
-                                    &mut recent,
+                                    None,
                                 ));
                             }
                         }
                     }
                 }
                 Event::End(TagEnd::CodeBlock) => {
-                    if let Some((start, true, body)) = block.take() {
-                        recent.retain(|(at, _)| start - at <= QUOTE_WINDOW);
-                        let quoted: Vec<Target> = recent.iter().map(|(_, t)| t.clone()).collect();
-                        out.extend(self.quote(note, start, &quoted, &body, &mut import));
+                    in_code = false;
+                    if let Some((start, quotes, body)) = block.take() {
+                        let (path, lines) = split_range(&quotes);
+                        let found = |problem, detail: &str| Finding {
+                            note: note.to_string(),
+                            line: start,
+                            problem,
+                            reference: quotes.clone(),
+                            detail: detail.into(),
+                        };
+                        if is_absolute(path) {
+                            out.push(found(Problem::Absolute, "names one machine's files"));
+                        } else if path.trim_end_matches('/').is_empty() {
+                            out.push(found(Problem::Missing, "a quote names no file"));
+                        } else {
+                            // A folder, with or without its `/`, is reported
+                            // once it is found.
+                            let cite = Cite {
+                                path: path.trim_end_matches('/').to_string(),
+                                line: lines.map(|(_, last)| last),
+                                rooted: false,
+                            };
+                            out.extend(self.cite(
+                                note,
+                                &quotes,
+                                cite,
+                                Kind::Code,
+                                &mut import,
+                                start,
+                                Some((&body, lines)),
+                            ));
+                        }
                     }
                 }
                 _ => {}
@@ -906,7 +923,7 @@ impl Checker<'_> {
         out
     }
 
-    /// Checks one cited path; remembers it for a quote below.
+    /// Checks one cited path, and the block that quotes it, if any.
     #[allow(clippy::too_many_arguments)]
     fn cite(
         &mut self,
@@ -916,7 +933,7 @@ impl Checker<'_> {
         kind: Kind,
         import: &mut Option<&mut Import>,
         n: usize,
-        recent: &mut Vec<(usize, Target)>,
+        quoted: Option<(&str, Option<(usize, usize)>)>,
     ) -> Option<Finding> {
         let finding = |problem, detail: String| Finding {
             note: note.to_string(),
@@ -926,7 +943,7 @@ impl Checker<'_> {
             detail,
         };
         let target = self.resolve(note, &cite, kind, import.as_deref());
-        let path = match &target {
+        let (path, file) = match &target {
             Target::Missing if cite.rooted => {
                 return Some(finding(
                     Problem::Absolute,
@@ -954,18 +971,36 @@ impl Checker<'_> {
                 ));
             }
             Target::Ambiguous | Target::Submodule | Target::Unchecked => return None,
-            Target::Workspace(p) | Target::Source(p) => p.clone(),
+            // Whether it is a file, not a folder: a quote needs one.
+            Target::Workspace(p) => (p.clone(), self.ws.files.contains(p)),
+            Target::Source(p) => (
+                p.clone(),
+                import
+                    .as_deref()
+                    .and_then(|i| i.source.as_ref())
+                    .is_some_and(|s| s.files.files.contains(p)),
+            ),
         };
-        recent.push((n, target.clone()));
         // `:0` names the whole file.
         if let Some(line) = cite.line.filter(|&l| l > 0) {
             if let Some(text) = self.text(&target, import) {
-                if line > text.count {
+                if line > text.lines.len() {
                     return Some(finding(
                         Problem::LineOutOfRange,
-                        format!("{path} has {} lines", text.count),
+                        format!("{path} has {} lines", text.lines.len()),
                     ));
                 }
+            }
+        }
+        if let Some((body, lines)) = quoted {
+            if !file {
+                return Some(finding(
+                    Problem::Missing,
+                    "a quote names a file, not a folder".into(),
+                ));
+            }
+            if let Some(found) = self.quote(note, n, &target, body, lines, import) {
+                return Some(found);
             }
         }
         if let (
@@ -985,15 +1020,15 @@ impl Checker<'_> {
         None
     }
 
-    /// A fenced block quoting one of the files cited just above it, with
-    /// some of its lines but not all. A block that shares no line with any
-    /// of them (a command, an output) is not a quote.
+    /// A fenced block quoting `target` (only `lines`, first to last, if
+    /// given) with a line the file does not have there.
     fn quote(
         &mut self,
         note: &str,
         start: usize,
-        quoted: &[Target],
+        target: &Target,
         body: &str,
+        lines: Option<(usize, usize)>,
         import: &mut Option<&mut Import>,
     ) -> Option<Finding> {
         // Elisions ("...", "…") stand for lines left out.
@@ -1005,21 +1040,23 @@ impl Checker<'_> {
         if code.is_empty() {
             return None;
         }
-        let mut best: Option<(usize, String)> = None;
-        for target in quoted {
-            let (Target::Workspace(p) | Target::Source(p)) = target else {
-                continue;
-            };
-            let Some(text) = self.text(target, import) else {
-                continue;
-            };
-            let hit = code.iter().filter(|l| text.lines.contains(**l)).count();
-            if best.as_ref().is_none_or(|(h, _)| hit > *h) {
-                best = Some((hit, p.clone()));
-            }
-        }
-        let (hit, path) = best?;
-        (hit > 0 && hit < code.len()).then(|| Finding {
+        let (Target::Workspace(path) | Target::Source(path)) = target else {
+            return None;
+        };
+        let text = self.text(target, import)?;
+        // `:0` names the whole file; a range past its end was reported.
+        let quoted: HashSet<&str> = match lines {
+            Some((first, last)) if first > 0 => text
+                .lines
+                .iter()
+                .skip(first - 1)
+                .take(last + 1 - first)
+                .map(String::as_str)
+                .collect(),
+            _ => text.lines.iter().map(String::as_str).collect(),
+        };
+        let hit = code.iter().filter(|l| quoted.contains(**l)).count();
+        (hit < code.len()).then(|| Finding {
             note: note.to_string(),
             line: start,
             problem: Problem::DriftedQuote,
@@ -1027,6 +1064,15 @@ impl Checker<'_> {
             detail: format!("{hit} of {} lines found in {path}", code.len()),
         })
     }
+}
+
+/// The file a fenced block's info string says it quotes, as written:
+/// ` ```lean quote=src/A.lean:10-20 ` (or `rust,quote=a.rs`). It may be
+/// empty, which is reported. A URL is not read.
+fn quote_of(info: &str) -> Option<&str> {
+    info.split(|c: char| c.is_whitespace() || c == ',')
+        .find_map(|w| w.strip_prefix("quote="))
+        .filter(|p| !p.contains("://"))
 }
 
 /// A path that names one machine's files.
@@ -1131,6 +1177,13 @@ fn code_cite(code: &str) -> Option<Cite> {
 /// `path:12`, `path:12-14`, `path:12:5` or `path#L12` into the path and
 /// its last line.
 fn split_line(word: &str) -> (&str, Option<usize>) {
+    let (path, lines) = split_range(word);
+    (path, lines.map(|(_, last)| last))
+}
+
+/// `path:12`, `path:12-14`, `path:12:5` or `path#L12` into the path and
+/// its first and last line.
+fn split_range(word: &str) -> (&str, Option<(usize, usize)>) {
     let (path, spec) = match word.split_once("#L").or_else(|| word.split_once(':')) {
         Some(x) => x,
         None => return (word, None),
@@ -1140,8 +1193,8 @@ fn split_line(word: &str) -> (&str, Option<usize>) {
         .split(['-', '–'])
         .map(|n| n.trim_start_matches('L').parse::<usize>());
     match (nums.next(), nums.next()) {
-        (Some(Ok(a)), None) => (path, Some(a)),
-        (Some(Ok(a)), Some(Ok(b))) => (path, Some(a.max(b))),
+        (Some(Ok(a)), None) => (path, Some((a, a))),
+        (Some(Ok(a)), Some(Ok(b))) => (path, Some((a.min(b), a.max(b)))),
         _ => (word, None),
     }
 }

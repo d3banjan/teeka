@@ -3,7 +3,8 @@
 //! at the commit they were imported from. Read-only, no models. A citation
 //! is a Markdown link, a wikilink, inline code that is wholly a
 //! path (with optional lines), a link to a commit of the source, or a
-//! fenced block quoting a file cited just above it. Paths in prose are read;
+//! fenced block that names the file it quotes (` ```py quote=a.py `).
+//! Paths in prose are read;
 //! hashes only as commit links.
 
 use std::path::Path;
@@ -209,8 +210,8 @@ fn a_cited_file_changed_in_the_source_since_the_import_is_flagged() {
 
 #[test]
 fn a_quoted_block_that_no_longer_matches_its_file_is_drifted() {
-    let note = "From `src/geometry.py`:\n\n```python\ndef area(r):\n    return 3.0 * r * r\n```\n\n\
-                And from `src/geometry.py`:\n\n```python\ndef unused():\n    pass\n```\n";
+    let note = "From the code:\n\n```python quote=src/geometry.py\ndef area(r):\n    return 3.0 * r * r\n```\n\n\
+                And:\n\n```python quote=src/geometry.py\ndef unused():\n    pass\n```\n";
     let (ws, _src, _) = imported(&[("docs/plan.md", note)]);
     let found = check::check(ws.path()).unwrap().findings;
     assert_eq!(found.len(), 1, "{found:?}");
@@ -315,19 +316,33 @@ fn a_bare_name_that_several_files_share_gives_the_same_answer_every_run() {
 }
 
 #[test]
-fn a_code_block_that_shares_no_line_with_the_cited_file_is_not_a_quote() {
-    let note = "Run `src/geometry.py`:\n\n```bash\npython src/geometry.py --fast\n```\n\n\
-                Output of `src/geometry.py`:\n\n```\n12.56\n```\n";
+fn a_block_that_names_no_file_is_not_a_quote() {
+    // A plan block that says what to write looks like a drifted quote of
+    // the file cited above it; only the author can say it quotes.
+    let note = "Change `src/geometry.py` to:\n\n\
+                ```python\ndef area(r):\n    return 3.0 * r * r\n```\n";
     let (ws, _src, _) = imported(&[("docs/plan.md", note)]);
     assert_eq!(problems(ws.path()), []);
 }
 
 #[test]
-fn a_quote_is_checked_against_each_file_cited_just_above_it() {
-    let note = "Compare `src/geometry.py` with `docs/other.md`:\n\n\
-                ```python\ndef area(r):\n    return 3.14 * r * r\n```\n";
+fn a_quote_names_its_file_like_inline_code_and_the_file_is_checked() {
+    let note = "```python quote=geometry.py:1-2\ndef area(r):\n    return 3.14 * r * r\n```\n\n\
+                ```python quote=src/gone.py\nx = 1\n```\n\n\
+                ```python quote=src/geometry.py\nx = 1\n```\n";
     let (ws, _src, _) = imported(&[("docs/plan.md", note)]);
-    assert_eq!(problems(ws.path()), []);
+    let got: Vec<(usize, Problem, String)> = problems(ws.path())
+        .into_iter()
+        .map(|p| (p.1, p.2, p.3))
+        .collect();
+    // A block that says what it quotes drifts even when no line is left.
+    assert_eq!(
+        got,
+        [
+            (6, Problem::Missing, "src/gone.py".into()),
+            (10, Problem::DriftedQuote, "src/geometry.py".into()),
+        ]
+    );
 }
 
 #[test]
@@ -366,8 +381,47 @@ fn line_numbers_on_links_are_checked_and_line_zero_means_the_whole_file() {
 }
 
 #[test]
+fn a_quote_with_lines_is_matched_against_those_lines_only() {
+    // Line 2 of src/geometry.py is the return; line 5 is `pass`.
+    let note = "~~~python linenos quote=src/geometry.py:2\n    return 3.14 * r * r\n~~~\n\n\
+                ~~~python quote=src/geometry.py#L1-L2 linenos\n    pass\n~~~\n";
+    let (ws, _src, _) = imported(&[("docs/plan.md", note)]);
+    let got: Vec<(usize, Problem)> = problems(ws.path())
+        .into_iter()
+        .map(|p| (p.1, p.2))
+        .collect();
+    assert_eq!(got, [(5, Problem::DriftedQuote)]);
+}
+
+#[test]
+fn a_quote_must_name_a_file_on_this_workspace() {
+    let note = "```py quote=/home/someone/a.py\nx = 1\n```\n\n\
+                ```py quote=src/\nx = 1\n```\n\n\
+                ```py quote=src\nx = 1\n```\n\n\
+                ```py quote=https://example.org/a.py\nx = 1\n```\n\n\
+                ```py quote=:3\nx = 1\n```\n\n\
+                ```py,quote=src/gone.py\nx = 1\n```\n";
+    let (ws, _src, _) = imported(&[("docs/plan.md", note)]);
+    let got: Vec<(usize, Problem)> = problems(ws.path())
+        .into_iter()
+        .map(|p| (p.1, p.2))
+        .collect();
+    // `src` without the slash is the folder too.
+    assert_eq!(
+        got,
+        [
+            (1, Problem::Absolute),
+            (5, Problem::Missing),
+            (9, Problem::Missing),
+            (17, Problem::Missing),
+            (21, Problem::Missing)
+        ]
+    );
+}
+
+#[test]
 fn lines_and_quotes_of_workspace_notes_are_checked_too() {
-    let note = "See `other.md:99`, and from `other.md`:\n\n```\n# Other\nNot in it.\n```\n";
+    let note = "See `other.md:99`, and:\n\n```md quote=other.md\n# Other\nNot in it.\n```\n";
     let (ws, _src, _) = imported(&[("docs/plan.md", note)]);
     let got: Vec<Problem> = problems(ws.path()).into_iter().map(|p| p.2).collect();
     assert_eq!(got, [Problem::LineOutOfRange, Problem::DriftedQuote]);
@@ -698,8 +752,8 @@ fn links_to_the_root_and_any_spelling_of_a_name_resolve() {
 #[test]
 fn drifted_quotes_and_unknown_commits_are_warnings() {
     let note = "Fixed in [abc](https://github.com/o/r/commit/abc1234def). \
-                From `src/geometry.py`:\n\n\
-                ```python\ndef area(r):\n    return 3.0 * r * r\n```\n";
+                From the code:\n\n\
+                ```python quote=src/geometry.py\ndef area(r):\n    return 3.0 * r * r\n```\n";
     let (ws, _src, _) = imported(&[("docs/plan.md", note)]);
     let got: Vec<(Problem, bool)> = problems(ws.path())
         .into_iter()
