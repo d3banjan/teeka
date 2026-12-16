@@ -4,10 +4,11 @@
 //! knows files, lines, commits, links and quoted blocks, and no language.
 //!
 //! Notes are read with a Markdown parser. A citation is a link or image,
-//! a wikilink, inline code that is wholly a path (with optional lines) or
-//! a commit hash, a fenced block that quotes a file cited just above it,
-//! or a path or commit named in prose (a guess: a bare name no file has is
-//! not reported).
+//! a wikilink, inline code that is wholly a path (with optional lines), a
+//! link to a commit of the source repository, or a fenced block that
+//! quotes a file cited just above it. A path named
+//! in prose is read too (a bare name that no file has, or had, is not
+//! reported); a hash is a commit only in a commit link.
 
 use crate::import::{self, Action, Plan};
 use pulldown_cmark::{
@@ -62,9 +63,9 @@ impl Problem {
     }
 
     /// Whether the reference is broken, as opposed to a warning. Unknown
-    /// commits and drifted quotes warn: hashes that are not commits
-    /// (session IDs, checksums) and blocks a plan prescribes look the same
-    /// to a deterministic check, and most such flags were false alarms.
+    /// commits and drifted quotes warn: a commit can be in the remote and
+    /// not in this clone, and a block a plan prescribes looks like a quote
+    /// to a deterministic check.
     pub fn breaks(self) -> bool {
         matches!(
             self,
@@ -189,9 +190,11 @@ struct Source {
     /// Files that differ between the import commit and the source's HEAD
     /// (a renamed file counts as deleted).
     changed: HashSet<String>,
-    /// Every commit the source knows, and every commit a submodule was
-    /// ever pinned at, sorted.
+    /// Every commit the source knows, sorted.
     commits: Vec<String>,
+    /// Its remotes, as `host/owner/repo` in lower case: a commit link is
+    /// checked only if it points into one of them.
+    remotes: Vec<String>,
     /// Every path the source's history has had.
     ever: HashSet<String>,
     /// Symlinks at the import commit: git holds their target's path, not
@@ -208,14 +211,11 @@ impl Source {
         let mut files = Vec::new();
         let mut submodules = Vec::new();
         let mut links = HashSet::new();
-        let mut pins = Vec::new();
         for entry in tree.split_terminator('\0') {
             let (meta, path) = entry
                 .split_once('\t')
                 .ok_or_else(|| format!("git ls-tree printed {entry:?}"))?;
             if meta.starts_with("160000") {
-                // "160000 commit <sha>": a pin, like the ones in history.
-                pins.extend(meta.split_whitespace().nth(2).map(String::from));
                 submodules.push(path.to_string());
             } else {
                 if meta.starts_with("120000") {
@@ -237,42 +237,30 @@ impl Source {
             .lines()
             .map(String::from)
             .collect();
-        // One pass over the history: raw entries, each
-        // ":<old mode> <new mode> <old> <new> <status>" then its path.
-        let raw = import::git(
+        // One pass over the history: every path any commit touched.
+        let ever = import::git(
             dir,
             &[
                 "log",
                 "--all",
                 "--format=",
-                "--raw",
-                "--no-abbrev",
+                "--name-only",
                 "--no-renames",
                 "-z",
             ],
-        )?;
-        let mut ever = HashSet::new();
-        let mut fields = raw.split('\0').map(|f| f.trim_start_matches('\n'));
-        while let Some(meta) = fields.next() {
-            let Some(meta) = meta.strip_prefix(':') else {
-                continue;
-            };
-            if let [old_mode, new_mode, old, new, ..] =
-                meta.split_whitespace().collect::<Vec<_>>()[..]
-            {
-                for (mode, sha) in [(old_mode, old), (new_mode, new)] {
-                    if mode == "160000" {
-                        pins.push(sha.to_string());
-                    }
-                }
-            }
-            if let Some(path) = fields.next().filter(|p| !p.is_empty()) {
-                ever.insert(path.to_string());
-            }
-        }
-        commits.extend(pins);
+        )?
+        .split('\0')
+        .map(|p| p.trim_start_matches('\n'))
+        .filter(|p| !p.is_empty())
+        .map(String::from)
+        .collect();
         commits.sort();
         commits.dedup();
+        let remotes = import::git(dir, &["remote", "-v"])?
+            .lines()
+            .filter_map(|l| l.split_whitespace().nth(1))
+            .map(remote_repo)
+            .collect();
         let blobs = Blobs::open(dir).ok_or("could not run git cat-file")?;
         Ok(Source {
             root: dir.clone(),
@@ -281,6 +269,7 @@ impl Source {
             submodules,
             changed,
             commits,
+            remotes,
             ever,
             links,
             blobs,
@@ -786,7 +775,7 @@ impl Checker<'_> {
                 }) => {
                     in_link += 1;
                     match link_type {
-                        LinkType::Autolink | LinkType::Email => {}
+                        LinkType::Email => {}
                         LinkType::WikiLink { .. } => {
                             let name = wiki_name(dest_url.split('#').next().unwrap_or(""));
                             let src_has = import
@@ -811,7 +800,20 @@ impl Checker<'_> {
                             }
                         }
                         _ => {
-                            if let Some(cite) = link_cite(&dest_url) {
+                            let source = import.as_deref().and_then(|i| i.source.as_ref());
+                            if let Some((repo, sha)) = commit_link(&dest_url) {
+                                if source
+                                    .is_some_and(|s| s.remotes.contains(&repo) && !s.knows(&sha))
+                                {
+                                    out.push(finding(
+                                        Problem::UnknownCommit,
+                                        &dest_url,
+                                        "not in the source's history".into(),
+                                    ));
+                                }
+                            } else if link_type == LinkType::Autolink {
+                                // `<https://...>`: a URL, not a path.
+                            } else if let Some(cite) = link_cite(&dest_url) {
                                 out.extend(self.cite(
                                     note,
                                     &dest_url,
@@ -836,21 +838,7 @@ impl Checker<'_> {
                 }
                 Event::Code(code) if in_link == 0 => {
                     let code = code.trim();
-                    if is_commit(code) {
-                        let known = match import.as_deref() {
-                            Some(Import {
-                                source: Some(s), ..
-                            }) => s.knows(code),
-                            _ => true,
-                        };
-                        if !known {
-                            out.push(finding(
-                                Problem::UnknownCommit,
-                                code,
-                                "not in the source's history".into(),
-                            ));
-                        }
-                    } else if is_absolute(code) && code_cite(code).is_some() {
+                    if is_absolute(code) && code_cite(code).is_some() {
                         out.push(finding(
                             Problem::Absolute,
                             code,
@@ -870,7 +858,7 @@ impl Checker<'_> {
                 }
                 Event::Start(Tag::CodeBlock(kind)) => {
                     // Only a fenced block can be a quote; an indented one is
-                    // an example, read neither as prose nor as a quote.
+                    // an example, not a quote.
                     let fenced = matches!(kind, CodeBlockKind::Fenced(_));
                     block = Some((n, fenced, String::new()));
                 }
@@ -879,40 +867,28 @@ impl Checker<'_> {
                 Event::Text(t) => {
                     if let Some((_, _, body)) = block.as_mut() {
                         body.push_str(&t);
-                    } else if in_link == 0 && !in_meta {
-                        let says_commit = says_commit(&text[starts[n - 1]..]);
+                    } else if in_link == 0 && !in_meta && block.is_none() {
+                        // Paths only: a hash in prose is not a commit.
                         for word in prose_words(&t) {
-                            if says_commit && is_commit(word) {
-                                if let Some(Import {
-                                    source: Some(s), ..
-                                }) = import.as_deref()
-                                {
-                                    if !s.knows(word) {
-                                        out.push(finding(
-                                            Problem::UnknownCommit,
-                                            word,
-                                            "not in the source's history".into(),
-                                        ));
-                                    }
-                                }
-                            } else if let Some(cite) = prose_cite(word) {
-                                if is_absolute(word) {
-                                    out.push(finding(
-                                        Problem::Absolute,
-                                        word,
-                                        "names one machine's files".into(),
-                                    ));
-                                } else {
-                                    out.extend(self.cite(
-                                        note,
-                                        word,
-                                        cite,
-                                        Kind::Prose,
-                                        &mut import,
-                                        n,
-                                        &mut recent,
-                                    ));
-                                }
+                            let Some(cite) = prose_cite(word) else {
+                                continue;
+                            };
+                            if is_absolute(word) {
+                                out.push(finding(
+                                    Problem::Absolute,
+                                    word,
+                                    "names one machine's files".into(),
+                                ));
+                            } else {
+                                out.extend(self.cite(
+                                    note,
+                                    word,
+                                    cite,
+                                    Kind::Prose,
+                                    &mut import,
+                                    n,
+                                    &mut recent,
+                                ));
                             }
                         }
                     }
@@ -1170,23 +1146,61 @@ fn split_line(word: &str) -> (&str, Option<usize>) {
     }
 }
 
-/// Inline code that is wholly a commit hash: 7 to 40 lower-case hex
-/// digits with at least one digit and one letter.
-fn is_commit(code: &str) -> bool {
-    (7..=40).contains(&code.len())
-        && code
-            .chars()
-            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
-        && code.chars().any(|c| c.is_ascii_digit())
-        && code.chars().any(|c| c.is_ascii_alphabetic())
+/// A link to a commit: `https://<host>/<owner>/<repo>/commit/<hash>`
+/// (or `/-/commit/`, as GitLab writes it), as the repository in
+/// [`remote_repo`]'s form and the hash in lower case. The hash is 7 to 40
+/// hex digits.
+fn commit_link(dest: &str) -> Option<(String, String)> {
+    let rest = dest
+        .strip_prefix("https://")
+        .or_else(|| dest.strip_prefix("http://"))?;
+    let (repo, after) = rest
+        .rsplit_once("/-/commit/")
+        // The last one: a repository may be named `commit`.
+        .or_else(|| rest.rsplit_once("/commit/"))?;
+    let sha = after.split(['/', '#', '?']).next()?;
+    // GitHub serves a commit as `.patch` and `.diff` too.
+    let sha = sha
+        .strip_suffix(".patch")
+        .or_else(|| sha.strip_suffix(".diff"))
+        .unwrap_or(sha)
+        .to_ascii_lowercase();
+    let hex = (7..=40).contains(&sha.len()) && sha.chars().all(|c| c.is_ascii_hexdigit());
+    // With its scheme, so a port (`github.com:443`) reads as one.
+    let repo = &dest[..dest.len() - rest.len() + repo.len()];
+    hex.then(|| (remote_repo(repo), sha))
 }
 
-/// Whether the line (up to its end) names a commit: the whole word
-/// "commit", "commits" or "committed".
-fn says_commit(rest: &str) -> bool {
-    let line = rest.split('\n').next().unwrap_or(rest);
-    line.split(|c: char| !c.is_alphabetic())
-        .any(|w| ["commit", "commits", "committed"].contains(&w.to_lowercase().as_str()))
+/// A remote URL as `host/owner/repo`, lower case, without `www.`:
+/// `https://host/o/r.git`, `ssh://git@host:22/o/r`, `git@host:o/r.git` all
+/// give `host/o/r`.
+fn remote_repo(url: &str) -> String {
+    let lower = url.to_ascii_lowercase();
+    let url = lower.as_str();
+    // Only a URL with a scheme can have a port: in scp-like
+    // `host:123/r`, `123` is the owner.
+    let (schemed, url) = url
+        .split_once("://")
+        .map_or((false, url), |(_, rest)| (true, rest));
+    let url = url.split_once('@').map_or(url, |(_, rest)| rest);
+    let url = url.strip_prefix("www.").unwrap_or(url);
+    let url = match url.split_once(':') {
+        // `ssh://host:22/o/r`: a port, digits up to the next `/`.
+        Some((host, rest))
+            if schemed
+                && rest
+                    .split('/')
+                    .next()
+                    .is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())) =>
+        {
+            format!("{host}{}", &rest[rest.find('/').unwrap_or(rest.len())..])
+        }
+        // scp-like `host:owner/repo`, an owner like `1password` included.
+        Some((host, path)) => format!("{host}/{path}"),
+        None => url.to_string(),
+    };
+    let url = url.trim_end_matches('/');
+    url.strip_suffix(".git").unwrap_or(url).to_string()
 }
 
 /// The words of a piece of prose, without the punctuation around them.
@@ -1207,4 +1221,66 @@ fn prose_words(text: &str) -> impl Iterator<Item = &str> {
 fn prose_cite(word: &str) -> Option<Cite> {
     let cite = code_cite(word)?;
     (!word.ends_with('/')).then_some(cite)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remotes_in_every_spelling_name_one_repository() {
+        for url in [
+            "https://github.com/O/R.git",
+            "http://github.com/o/r/",
+            "ssh://git@github.com/o/r.git",
+            "git@github.com:o/r.git",
+            "ssh://git@github.com:22/o/r",
+            "https://www.github.com/o/r",
+            "https://WWW.GitHub.com/o/r",
+            "git@github.com:o/r.GIT",
+        ] {
+            assert_eq!(remote_repo(url), "github.com/o/r", "{url}");
+        }
+        // An owner that starts with digits is not a port.
+        assert_eq!(
+            remote_repo("git@github.com:1password/r.git"),
+            "github.com/1password/r"
+        );
+        assert_eq!(
+            remote_repo("git@github.com:3b1b/manim"),
+            "github.com/3b1b/manim"
+        );
+        assert_eq!(
+            remote_repo("git@github.com:123/tools.git"),
+            "github.com/123/tools"
+        );
+    }
+
+    #[test]
+    fn commit_links_give_their_repository_and_hash() {
+        let got = |d| commit_link(d);
+        assert_eq!(
+            got("https://github.com/o/r/commit/ABC1234#diff-1"),
+            Some(("github.com/o/r".into(), "abc1234".into()))
+        );
+        assert_eq!(
+            got("https://gitlab.com/g/s/r/-/commit/abc1234def"),
+            Some(("gitlab.com/g/s/r".into(), "abc1234def".into()))
+        );
+        assert_eq!(
+            got("https://github.com/o/commit/commit/abc1234"),
+            Some(("github.com/o/commit".into(), "abc1234".into()))
+        );
+        assert_eq!(
+            got("https://github.com:443/o/r/commit/abc1234"),
+            Some(("github.com/o/r".into(), "abc1234".into()))
+        );
+        assert_eq!(
+            got("https://github.com/o/r/commit/abc1234.patch"),
+            Some(("github.com/o/r".into(), "abc1234".into()))
+        );
+        assert_eq!(got("https://github.com/o/r/commit/abc"), None);
+        assert_eq!(got("https://github.com/o/r/commits/main"), None);
+        assert_eq!(got("../commit/abc1234"), None);
+    }
 }

@@ -11,6 +11,9 @@ is cited by path, line and commit, never by symbol.
 
 Notes are read with a Markdown parser, so nothing inside code blocks or
 inline code is taken for a link, and nothing in YAML front matter is read.
+Paths named in prose are read too (`see src/a.py:12`), but
+a bare hash (`3f1c2ab`, in prose or inline code) is not a commit: session
+IDs and checksums look the same. A commit is cited by linking it.
 
 | Written as | Read as |
 | --- | --- |
@@ -19,14 +22,21 @@ inline code is taken for a link, and nothing in YAML front matter is read.
 | `[text](/docs/a.md)` | a link from the root (the workspace's, or the source's), `..` resolved |
 | `[[name]]`, `[[folder/name\|alias]]` | a wikilink: a note of that base name anywhere, any case |
 | inline code that is wholly a path: `src/a.py`, `src/a.py:12`, `src/a.py:12-20`, `src/a.py:12:5`, `results/` | a cited file or folder, with lines |
-| inline code that is wholly 7–40 lower-case hex with a digit and a letter: `3f1c2ab` | a commit |
 | a word in prose that is a path with an extension: `see src/a.py:12` | a guessed citation |
-| a word in prose that is a commit hash, on a line with the word "commit", "commits" or "committed" | a guessed commit |
+| `[text](https://github.com/o/r/commit/3f1c2ab)` or `<https://...>`, GitLab's `/-/commit/`, `.patch` or `.diff` | a commit, if `o/r` is a remote of the note's source |
 | a fenced block within 3 lines of cited files | a quote, if it shares a line with one of them |
 
 A path in inline code needs one of the extensions `md`, `lean`, `py`, `rs`,
 `json`, `yaml`, `yml`, `toml`, `sh`, `ts`, `js`, `tsv`, `csv`, `txt`,
-`ipynb`, `tex`, `bib`, or a trailing `/`. Links with a URI scheme (`https:`,
+`ipynb`, `tex`, `bib`, or a trailing `/`. A commit link counts when its
+host, owner and repository match a remote of the source (any URL form:
+`https://`, `ssh://`, `git@host:o/r.git`, with or without `www.`), and is
+checked against every commit the source has. A note with no source, or a
+source with no remote, has no commit links to check; neither has a source
+whose only remote uses an SSH host alias (`git@github-work:o/r.git`) or
+another SSH host (`ssh.github.com`), since no link carries that host: add
+an `https://` remote. Commit links inside a pull request
+(`/pull/5/commits/<hash>`) are not read. Other links with a URI scheme (`https:`,
 `mailto:`, `tel:`, `data:`, `doi:`...), links starting `//` and anchors in
 the same note are not checked; a `file:` link is an absolute path. Link
 targets are percent-decoded, and `?query` is dropped. A wikilink whose name
@@ -71,7 +81,8 @@ import that copied it (the deepest, if two did); a note added later, by
 $ teeka check
 r/plan.md:2: missing: gone.md
 r/plan.md:5: line out of range: src/a.py:40-42 (src/a.py has 12 lines)
-r/plan.md:7: warning: unknown commit: abc1234def (not in the source's history)
+r/plan.md:7: warning: unknown commit: https://github.com/o/r/commit/abc1234def
+(not in the source's history)
 r/plan.md:9: warning: changed since import: src/a.py (src/a.py differs
 from the import commit)
 r/plan.md:12: warning: drifted quote: src/a.py (1 of 2 lines found in src/a.py)
@@ -86,7 +97,7 @@ output.)
 | absolute path | names one machine's files (`/home/...`, `~/...`, `file:`), or a root link that is not there | yes |
 | outside workspace | a relative link climbs above the workspace | yes |
 | line out of range | past the end of the file (`:0` names the whole file) | yes |
-| unknown commit | the source's history has no such commit, and no submodule was ever pinned at it | no, a warning |
+| unknown commit | a linked commit of the source that its history does not have | no, a warning |
 | drifted quote | the block shares some lines with the file, not all | no, a warning |
 | changed since import | the cited source file differs at the source's HEAD (renamed counts) | no, a warning |
 | added to the source after import | the file is in the source's working tree, committed after the import commit | no, a warning |
@@ -98,10 +109,9 @@ file cited above it (a command, an output) is not a quote. Every line
 counts, so a block that shares only a trivial line (`pass`, `}`) with a file
 cited just above it is read as a quote and drifts.
 
-Unknown commits and drifted quotes are warnings: a hash that is not a
-commit (a session ID, a checksum) and a block a plan prescribes look the
-same to a deterministic check, and on a real notes repo most such flags were
-false alarms.
+Unknown commits and drifted quotes are warnings: a commit can be in the
+remote and not in this clone, and a block a plan prescribes looks like a
+quote to a deterministic check.
 
 The exit code is 1 when any citation breaks, 0 when there are only warnings
 or nothing to report, and 2 when the check could not run. A source that
