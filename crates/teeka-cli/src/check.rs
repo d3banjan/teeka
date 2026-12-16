@@ -10,7 +10,7 @@
 //! in prose is read too (a bare name that no file has, or had, is not
 //! reported); a hash is a commit only in a commit link.
 
-use crate::import::{self, Action, Plan};
+use crate::import::{self, Action};
 use pulldown_cmark::{
     CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd, TextMergeWithOffset,
 };
@@ -51,6 +51,10 @@ pub enum Problem {
     AddedLater,
     /// A quoted code block whose lines are not all in the file it quotes.
     DriftedQuote,
+    /// A cited file in the working tree of the repository the workspace
+    /// sits in that git ignores (generated output, say): it can be read,
+    /// not verified.
+    Ignored,
 }
 
 impl Problem {
@@ -68,6 +72,7 @@ impl Problem {
             Problem::Untracked => "not in the source's history",
             Problem::AddedLater => "added to the source after import",
             Problem::DriftedQuote => "drifted quote",
+            Problem::Ignored => "ignored by git",
         }
     }
 
@@ -85,6 +90,7 @@ impl Problem {
             Problem::Untracked => "untracked",
             Problem::AddedLater => "added_later",
             Problem::DriftedQuote => "drifted_quote",
+            Problem::Ignored => "ignored",
         }
     }
 
@@ -197,10 +203,15 @@ impl Drop for Blobs {
     }
 }
 
-/// An import's source repository, as at the import commit.
+/// An import's source repository, as at the import commit; or the
+/// repository the workspace sits in, as it is now (`live`).
 struct Source {
     root: PathBuf,
     commit: String,
+    /// The repository the workspace sits in: its files are those at HEAD
+    /// and those in the working tree that git does not ignore, and their
+    /// text is read from the working tree.
+    live: bool,
     /// Files at the import commit.
     files: Files,
     /// Submodule paths at the import commit: citations into them are not
@@ -262,8 +273,7 @@ fn line_starts(text: &str) -> Vec<usize> {
 }
 
 impl Source {
-    fn open(plan: &Plan, commit: &str) -> Result<Source, String> {
-        let dir = &plan.source.root;
+    fn open(dir: &Path, commit: &str, live: bool) -> Result<Source, String> {
         let tree = import::git(dir, &["ls-tree", "-r", "-z", "--full-tree", commit])?;
         let mut files = Vec::new();
         let mut submodules = Vec::new();
@@ -281,11 +291,33 @@ impl Source {
                 files.push(path.to_string());
             }
         }
+        if live {
+            // Not committed yet, and not ignored: the working tree's.
+            // Staged (`--cached`) as well as untracked.
+            let others = import::git(
+                dir,
+                &[
+                    "ls-files",
+                    "-z",
+                    "--cached",
+                    "--others",
+                    "--exclude-standard",
+                ],
+            )?;
+            files.extend(others.split_terminator('\0').map(String::from));
+            // The index repeats what HEAD has: one entry each, or a bare
+            // name would match its own file twice and read as ambiguous.
+            files.sort();
+            files.dedup();
+        }
         // Against the working tree, so an edit not committed yet counts;
-        // against HEAD where there is no working tree.
+        // against HEAD where there is no working tree. The repository the
+        // workspace sits in has no earlier copy to compare with: its notes
+        // are written against it as it is.
         let worktree = import::git(dir, &["diff", "--name-only", "--no-renames", "-z", commit]);
         let has_worktree = worktree.is_ok();
         let changed = match worktree {
+            _ if live => String::new(),
             Ok(names) => names,
             Err(_) => import::git(
                 dir,
@@ -327,8 +359,9 @@ impl Source {
             .collect();
         let blobs = Blobs::open(dir).ok_or("could not run git cat-file")?;
         Ok(Source {
-            root: dir.clone(),
+            root: dir.to_path_buf(),
             commit: commit.to_string(),
+            live,
             files: Files::new(files),
             submodules,
             changed,
@@ -345,18 +378,64 @@ impl Source {
     }
 
     fn text(&mut self, path: &str) -> Option<Rc<Text>> {
-        if self.links.contains(path) {
-            return None;
-        }
         if let Some(t) = self.texts.get(path) {
             return t.clone();
         }
-        let t = self
-            .blobs
-            .read(&self.commit, path)
-            .map(|s| Rc::new(Text::new(&s)));
+        // A symlink at the commit holds only a path, not text; in the
+        // working tree it may since have become a regular file.
+        let link = self.links.contains(path);
+        let t = match self.live {
+            // What HEAD holds, if the working copy can't be read safely.
+            true => self
+                .working(path)
+                .or_else(|| (!link).then(|| self.blobs.read(&self.commit, path))?),
+            false if link => None,
+            false => self.blobs.read(&self.commit, path),
+        }
+        .map(|s| Rc::new(Text::new(&s)));
         self.texts.insert(path.to_string(), t.clone());
         t
+    }
+
+    /// `path` as the working tree has it; `None` if it is gone, not a
+    /// regular file, reached through a symlink (which could lead out of
+    /// the repository) or not UTF-8.
+    fn working(&self, path: &str) -> Option<String> {
+        if !self.on_disk(path).is_some_and(|m| m.is_file()) {
+            return None;
+        }
+        std::fs::read_to_string(self.root.join(path)).ok()
+    }
+
+    /// Whether git ignores `path` in the working tree.
+    fn ignored(&self, path: &str) -> bool {
+        import::git_command(&self.root)
+            .args(["check-ignore", "-q", "--", path])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    /// What is at `path` in the working tree, if no folder on the way to
+    /// it is a symlink; a symlink at `path` itself is returned as one.
+    fn on_disk(&self, path: &str) -> Option<std::fs::Metadata> {
+        let mut at = self.root.clone();
+        let mut parts = Path::new(path).components().peekable();
+        while let Some(part) = parts.next() {
+            let std::path::Component::Normal(part) = part else {
+                return None;
+            };
+            at.push(part);
+            let meta = std::fs::symlink_metadata(&at).ok()?;
+            if parts.peek().is_none() {
+                return Some(meta);
+            }
+            if !meta.is_dir() {
+                return None;
+            }
+        }
+        None
     }
 
     /// Whether `prefix` (lower-case hex) starts a commit the source knows.
@@ -617,6 +696,9 @@ enum Target {
     Untracked(String),
     /// In the source's working tree and committed after the import.
     Later(String),
+    /// In the working tree of the repository the workspace sits in, and
+    /// ignored by git.
+    Ignored(String),
     /// A bare file name that more than one file has: found, but which one
     /// is not known, so its lines are not checked.
     Ambiguous,
@@ -750,7 +832,7 @@ pub fn check(workspace: &Path) -> Result<Report, String> {
         }) else {
             continue;
         };
-        let source = match Source::open(plan, &commit) {
+        let source = match Source::open(&plan.source.root, &commit, false) {
             Ok(s) => Some(s),
             Err(_) => {
                 unchecked.push(plan.source.root.display().to_string());
@@ -775,15 +857,42 @@ pub fn check(workspace: &Path) -> Result<Report, String> {
     // The deepest folder first: a note copied by two imports (a later
     // one into a subfolder) belongs to the nearest.
     imports.sort_by_key(|i| std::cmp::Reverse(i.into.len()));
+    // Every other note rests on the repository the workspace sits in, if
+    // there is one: last, so an import's notes stay the import's.
+    let notes: Vec<&String> = tracked
+        .iter()
+        .filter(|p| NOTE_EXTENSIONS.iter().any(|e| p.ends_with(e)))
+        .collect();
+    if let Some((root, prefix)) = enclosing(workspace) {
+        let copies = notes
+            .iter()
+            .filter(|n| !imports.iter().any(|i| i.holds(n)))
+            .map(|n| {
+                (
+                    (*n).clone(),
+                    join(&prefix, n).unwrap_or_else(|| (*n).clone()),
+                )
+            })
+            .collect();
+        let source = match Source::open(&root, "HEAD", true) {
+            Ok(s) => Some(s),
+            Err(_) => {
+                unchecked.push(root.display().to_string());
+                None
+            }
+        };
+        imports.push(Import {
+            into: String::new(),
+            copies,
+            source,
+        });
+    }
     let mut checker = Checker {
         store: &store,
         ws,
         texts: HashMap::new(),
     };
     let mut findings = Vec::new();
-    let notes = tracked
-        .iter()
-        .filter(|p| NOTE_EXTENSIONS.iter().any(|e| p.ends_with(e)));
     for note in notes {
         if imports.iter().any(|i| *note == i.source_note()) {
             continue;
@@ -799,6 +908,22 @@ pub fn check(workspace: &Path) -> Result<Report, String> {
         findings,
         unchecked,
     })
+}
+
+/// The git repository `workspace` sits in, with a commit at HEAD, and the
+/// workspace's place in it (`""` at its top); `None` if there is none.
+fn enclosing(workspace: &Path) -> Option<(PathBuf, String)> {
+    let top = import::git(workspace, &["rev-parse", "--show-toplevel"]).ok()?;
+    import::git(workspace, &["rev-parse", "--verify", "-q", "HEAD"]).ok()?;
+    let top = std::fs::canonicalize(top.trim()).ok()?;
+    let here = std::fs::canonicalize(workspace).ok()?;
+    let prefix = here.strip_prefix(&top).ok()?;
+    let prefix = prefix
+        .components()
+        .map(|c| c.as_os_str().to_str())
+        .collect::<Option<Vec<_>>>()?
+        .join("/");
+    Some((top, prefix))
 }
 
 /// A set of file paths, with their folders and base names.
@@ -952,14 +1077,19 @@ impl Checker<'_> {
         } else {
             join(parent(note), &cite.path)
         };
-        let Some(here) = here else {
+        // Above the workspace's top is outside it, unless the note's source
+        // has it: a workspace in a subfolder of its repository citing
+        // `../src/a.py`.
+        let outside = here.is_none();
+        if outside && source.is_none() {
             return Target::Outside;
-        };
+        }
         // The workspace names files in Unicode NFC; the source keeps git's
         // spelling, so only workspace lookups are normalised.
-        let here = teeka_store::canonical(&here);
-        if self.ws.has(&here) {
-            return Target::Workspace(here);
+        if let Some(here) = here.map(|h| teeka_store::canonical(&h)) {
+            if self.ws.has(&here) {
+                return Target::Workspace(here);
+            }
         }
         if let (Some(i), Some(s)) = (import, source) {
             let rel = i.copies.get(note).map_or("", String::as_str);
@@ -985,7 +1115,18 @@ impl Checker<'_> {
                 }
             }
             for cand in &tries {
-                if !cand.is_empty() && s.root.join(cand).exists() {
+                if cand.is_empty() {
+                    continue;
+                }
+                if s.live {
+                    // On disk but not listed: ignored, or a folder git
+                    // can't list (an empty one), which is not found.
+                    if s.on_disk(cand).is_some() && s.ignored(cand) {
+                        return Target::Ignored(cand.clone());
+                    }
+                    continue;
+                }
+                if s.root.join(cand).exists() {
                     return if s.ever.contains(cand) {
                         Target::Later(cand.clone())
                     } else {
@@ -993,6 +1134,9 @@ impl Checker<'_> {
                     };
                 }
             }
+        }
+        if outside {
+            return Target::Outside;
         }
         let tail = format!("/{}", cite.path);
         let gone =
@@ -1256,6 +1400,12 @@ impl Checker<'_> {
                 return Some(finding(
                     Problem::AddedLater,
                     format!("{p} was committed after the import commit"),
+                ));
+            }
+            Target::Ignored(p) => {
+                return Some(finding(
+                    Problem::Ignored,
+                    format!("{p} is ignored by git: it can be read, not verified"),
                 ));
             }
             Target::Ambiguous | Target::Submodule | Target::Unchecked => return None,

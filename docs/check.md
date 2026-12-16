@@ -3,7 +3,11 @@
 `teeka check` reads every approved note (`.md`, `.markdown` or `.mdx`) in
 the workspace and checks each citation in it. Notes that came in with
 `teeka import` are also checked against their source repository, as it was at the
-import commit. The check is read-only and deterministic: it knows files,
+import commit. Every other note, when the workspace sits inside a git
+repository (a code repository whose notes an agent keeps, say), is
+checked against that repository as it is now: see
+[The repository the workspace sits in](#the-repository-the-workspace-sits-in).
+The check is read-only and deterministic: it knows files,
 lines, commits, links and quoted blocks, and no programming language. Code
 is cited by path, line and commit, never by symbol.
 
@@ -48,6 +52,27 @@ without its scheme (`github.com/u/r/a.md`) reads as a path and is reported
 missing. Text that an escape splits (`gone\_file.md`) is read whole. A bare
 name guessed from prose (`Node.js`) counts only if some file has, or once
 had, that name: a guess that names nothing is not reported.
+
+## The repository the workspace sits in
+
+When the workspace folder is inside a git repository with at least one
+commit, that repository is the source of every note no import copied in,
+and its paths are written from the note's place in the repository (a
+workspace in `notes/` cites `../src/a.py`, or `/src/a.py` from the top).
+
+1. A cited path resolves at the repository's HEAD first, then as a file
+   in its working tree or index that git does not ignore (written or
+   staged, not committed yet).
+2. Line numbers and quotes are read from the working copy, so an edit
+   counts before it is committed. A file the working copy no longer has
+   as a regular file, or reaches only through a symlinked folder, is read
+   as HEAD has it; nothing is read through a symlink.
+3. A cited file that is on disk but ignored by git (generated output,
+   say) is the warning `ignored by git`: it can be read, not verified.
+4. A commit link whose repository is one of its remotes is checked
+   against the repository's history.
+
+A symlink in the working tree is found, and its lines are not read.
 
 ## How a path is resolved
 

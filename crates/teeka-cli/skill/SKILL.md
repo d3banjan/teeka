@@ -34,17 +34,17 @@ your other file tools. Teeka has no search command.
 ## Citing
 
 Cite whatever a claim rests on, in a form `teeka check` can follow.
-`teeka check` resolves a path against the notes teeka tracks and, for a
-note that came in with `teeka import`, against its source repository at
-the import commit. A file that is neither, such as code in the folder
-that teeka does not track, is reported missing: cite it with a link to
-its page on the repository host instead, until check can follow it.
+When the workspace sits in a git repository, cite its code by path from
+the note's place in the repository: `teeka check` finds it at HEAD or,
+not committed yet, in the working tree, and reads lines from the working
+copy. A file git ignores is only a warning: it can be read, not
+verified, so prefer citing what produced it.
 
 | What | Write |
 | --- | --- |
 | a note | `[title](other-note.md)` or `[[other-note]]` |
-| a file of an imported source, or lines in it | `` `src/geometry.py:40-52` `` (inline code holding only the path) |
-| a commit of an imported source | `[3f1c2ab](https://github.com/owner/repo/commit/3f1c2ab)`, a link on a host the source has as a remote |
+| a file, or lines in it | `` `src/geometry.py:40-52` `` (inline code holding only the path) |
+| a commit | `[3f1c2ab](https://github.com/owner/repo/commit/3f1c2ab)`, a link on a host the source, or the repository around the workspace, has as a remote |
 | quoted code | a fenced block that names its file: ` ```py quote=src/geometry.py:40-52 ` |
 | a web page | `[title](https://...)` (check does not follow web links yet) |
 
