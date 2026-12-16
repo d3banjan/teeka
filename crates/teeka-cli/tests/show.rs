@@ -4,6 +4,7 @@
 
 use std::path::Path;
 use std::process::Command;
+use teeka_cli::edit::{Target, edit};
 use teeka_cli::show::{Kind, show};
 use teeka_cli::{propose, workspace};
 use teeka_store::ProposalId;
@@ -26,6 +27,10 @@ fn proposed(ws: &Path, intent: &str, files: &[(&str, &str)]) -> ProposalId {
 fn approved(ws: &Path, files: &[(&str, &str)]) {
     let p = proposed(ws, "start", files);
     workspace::approve(ws, p).unwrap();
+}
+
+fn saves(text: &'static str) -> impl FnOnce(&Path) -> Result<(), String> {
+    move |file: &Path| std::fs::write(file, text).map_err(|e| e.to_string())
 }
 
 const TEN: &str = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n";
@@ -122,6 +127,21 @@ fn every_file_is_shown_in_path_order_or_just_the_one_asked_for() {
     assert_eq!(one.files[0].path, "b.md");
     let err = show(ws.path(), p, Some("d.md")).unwrap_err();
     assert!(err.contains("p2 does not change d.md"), "{err}");
+}
+
+#[test]
+fn several_edits_to_one_file_show_as_one_diff() {
+    let ws = tempfile::tempdir().unwrap();
+    approved(ws.path(), &[("a.md", "one\n")]);
+    let p = edit(ws.path(), Target::New("why"), "a.md", saves("two\n"))
+        .unwrap()
+        .proposal
+        .unwrap();
+    edit(ws.path(), Target::Open(p), "a.md", saves("three\n")).unwrap();
+    assert_eq!(
+        show(ws.path(), p, None).unwrap().files[0].diff,
+        "--- a/a.md\n+++ b/a.md\n@@ -1 +1 @@\n-one\n+three\n"
+    );
 }
 
 #[test]

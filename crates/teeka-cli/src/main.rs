@@ -1,7 +1,7 @@
 //! `teeka reanchor`: re-anchor a stream of cases, one JSON object per line.
 //! `teeka import`: see [`teeka_cli::import`]; `teeka approve`,
 //! `teeka deny`, `teeka write` and `teeka status`: see
-//! [`teeka_cli::workspace`];
+//! [`teeka_cli::workspace`]; `teeka edit`: see [`teeka_cli::edit`];
 //! `teeka show`: see [`teeka_cli::show`];
 //! `teeka settings`: see [`teeka_cli::settings`].
 //!
@@ -95,6 +95,8 @@ const USAGE: &str = "usage:
   teeka import plan SOURCE --into DIR
   teeka import apply ID
   teeka propose -m INTENT DIR
+  teeka edit -m INTENT PATH
+  teeka edit PROPOSAL PATH
   teeka show PROPOSAL [PATH]
   teeka check
   teeka approve PROPOSAL
@@ -173,6 +175,29 @@ fn propose(intent: &str, from: &str) -> Result<(), String> {
         "next: teeka approve {} or teeka deny {}",
         done.proposal, done.proposal
     );
+    Ok(())
+}
+
+/// `teeka edit`: open `path` in the person's editor and stage what they
+/// save, on a new proposal with `intent` or on open proposal `to`.
+fn edit(target: teeka_cli::edit::Target, path: &str) -> Result<(), String> {
+    use teeka_cli::edit::{Outcome, Target};
+    let done = teeka_cli::edit::edit(Path::new("."), target, path, teeka_cli::edit::system_editor)?;
+    let (what, p) = match (done.outcome, done.proposal) {
+        (Outcome::Unchanged, _) => {
+            println!("{}: no change; nothing proposed", one_line(&done.path));
+            return Ok(());
+        }
+        (Outcome::Changed, Some(p)) => ("changed", p),
+        (Outcome::Added, Some(p)) => ("new", p),
+        (_, None) => unreachable!("a staged edit names its proposal"),
+    };
+    let path = one_line(&done.path);
+    match target {
+        Target::New(intent) => println!("opened {p} \"{}\": {path} {what}", one_line(intent)),
+        Target::Open(_) => println!("added to {p}: {path} {what}"),
+    }
+    println!("next: teeka show {p}, then teeka approve {p} or teeka deny {p}");
     Ok(())
 }
 
@@ -453,6 +478,12 @@ fn main() -> ExitCode {
         ["reanchor"] => run(),
         ["import", rest @ ..] => import(rest),
         ["propose", "-m", intent, from] | ["propose", from, "-m", intent] => propose(intent, from),
+        ["edit", "-m", intent, path] | ["edit", path, "-m", intent] => {
+            edit(teeka_cli::edit::Target::New(intent), path)
+        }
+        ["edit", p, path] if !p.starts_with('-') && !path.starts_with('-') => {
+            proposal_id(p).and_then(|p| edit(teeka_cli::edit::Target::Open(p), path))
+        }
         ["show", p] => show(p, None),
         ["show", p, path] => show(p, Some(path)),
         ["check"] => return check(),
