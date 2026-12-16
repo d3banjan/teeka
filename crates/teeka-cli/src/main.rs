@@ -1,7 +1,9 @@
 //! `teeka reanchor`: re-anchor a stream of cases, one JSON object per line.
 //! `teeka import`: see [`teeka_cli::import`]; `teeka approve`,
 //! `teeka deny`, `teeka write` and `teeka status`: see
-//! [`teeka_cli::workspace`]; `teeka settings`: see [`teeka_cli::settings`].
+//! [`teeka_cli::workspace`];
+//! `teeka show`: see [`teeka_cli::show`];
+//! `teeka settings`: see [`teeka_cli::settings`].
 //!
 //! Input line (field names follow teeka-bench's `spans.jsonl`):
 //!
@@ -93,6 +95,7 @@ const USAGE: &str = "usage:
   teeka import plan SOURCE --into DIR
   teeka import apply ID
   teeka propose -m INTENT DIR
+  teeka show PROPOSAL [PATH]
   teeka check
   teeka approve PROPOSAL
   teeka deny PROPOSAL
@@ -160,8 +163,9 @@ fn import(args: &[&str]) -> Result<(), String> {
 fn propose(intent: &str, from: &str) -> Result<(), String> {
     let done = teeka_cli::propose::propose(Path::new("."), intent, Path::new(from))?;
     println!(
-        "opened {} \"{intent}\": {} new, {} changed",
+        "opened {} \"{}\": {} new, {} changed",
         done.proposal,
+        one_line(intent),
         done.added.len(),
         done.changed.len()
     );
@@ -172,13 +176,42 @@ fn propose(intent: &str, from: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// `teeka show P [PATH]`: the intent, the files with what happens to
+/// each, then each diff. A file approving would be refused for goes to
+/// stderr.
+fn show(p: &str, only: Option<&str>) -> Result<(), String> {
+    use teeka_cli::show::Kind;
+    let p = proposal_id(p)?;
+    let shown = teeka_cli::show::show(Path::new("."), p, only)?;
+    for path in &shown.approved_since {
+        eprintln!(
+            "teeka: {} was approved by another proposal since {p} was opened; \
+             approving {p} will be refused",
+            one_line(path)
+        );
+    }
+    println!("{p}: {}", one_line(&shown.intent));
+    for f in &shown.files {
+        let kind = match f.kind {
+            Kind::Added => "new",
+            Kind::Changed => "changed",
+        };
+        println!("{}\t{kind}", one_line(&f.path));
+    }
+    println!();
+    for f in &shown.files {
+        print!("{}", f.diff);
+    }
+    Ok(())
+}
+
 /// `teeka check`: one line per problem on stdout; exits 1 if any
 /// citation is broken (a warning alone does not fail), 2 if it could not
 /// run.
 fn check() -> ExitCode {
     match teeka_cli::check::check(Path::new(".")) {
         Err(e) => {
-            eprintln!("teeka: {e}");
+            eprintln!("teeka: {}", safe_lines(&e));
             ExitCode::from(2)
         }
         Ok(report) => {
@@ -247,7 +280,7 @@ fn status() -> Result<(), String> {
     use teeka_cli::workspace::FileState;
     let s = teeka_cli::workspace::status(Path::new("."))?;
     for (p, intent) in &s.proposals {
-        println!("{p}\topen\t{intent}");
+        println!("{p}\topen\t{}", one_line(intent));
     }
     for (path, state) in &s.files {
         let state = match state {
@@ -256,7 +289,7 @@ fn status() -> Result<(), String> {
             FileState::External => "changed outside teeka",
             FileState::Missing => "missing",
         };
-        println!("{path}\t{state}");
+        println!("{}\t{state}", one_line(path));
     }
     Ok(())
 }
@@ -283,10 +316,25 @@ fn with_reason<'a, const N: usize>(
     Ok((rest, why))
 }
 
+/// `s` as it is, line breaks and tabs included, with every other
+/// character that could act on the terminal or print as nothing written
+/// as `\u{..}`: for errors, which name paths and may span lines.
+fn safe_lines(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c != '\n' && c != '\t' && teeka_cli::show::hidden(c) {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// `s` on one line, safe to print: tabs and line breaks are written as
-/// `\t`, `\n` and `\r`, and terminal escapes, other control characters,
-/// line separators and bidi overrides as `\u{..}`, so text from the
-/// settings log can't act on the terminal or reorder what it shows.
+/// `\t`, `\n` and `\r`, and the other characters
+/// [`teeka_cli::show::hidden`] names as `\u{..}`, so text from the
+/// settings log can't act on the terminal, reorder what it shows or hide.
 fn one_line(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -295,13 +343,8 @@ fn one_line(s: &str) -> String {
             '\t' => out.push_str("\\t"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
-            // Cc controls, line and paragraph separators, and the bidi
-            // overrides and isolates that reorder what follows them.
-            c if c.is_control()
-                || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') =>
-            {
-                out.extend(c.escape_default())
-            }
+            // Controls, separators, bidi and invisible characters.
+            c if teeka_cli::show::hidden(c) => out.extend(c.escape_default()),
             c => out.push(c),
         }
     }
@@ -410,6 +453,8 @@ fn main() -> ExitCode {
         ["reanchor"] => run(),
         ["import", rest @ ..] => import(rest),
         ["propose", "-m", intent, from] | ["propose", from, "-m", intent] => propose(intent, from),
+        ["show", p] => show(p, None),
+        ["show", p, path] => show(p, Some(path)),
         ["check"] => return check(),
         ["approve", p] => approve(p),
         ["deny", p] => deny(p),
@@ -426,7 +471,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("teeka: {e}");
+            eprintln!("teeka: {}", safe_lines(&e));
             ExitCode::FAILURE
         }
     }
