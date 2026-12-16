@@ -46,14 +46,18 @@ pijul-core = { version = "=1.0.0-beta.27", default-features = false,
     pristine/db                sanakirja graph (cache, never synced)
     log                        approved patch hashes in apply order (truth)
     sidecars/notes/foo.md      sidecar: file hash (later: refs, pointer index)
-    pending/notes/foo.md       rendered pending view (cache)
+    pending/p3/notes/foo.md    teeka edit's writable copy while the editor runs;
+                               kept if a save can't be staged (`new/` for a new
+                               proposal)
     proposals/p3.md            open proposal: base, staged patches, intent (truth)
     ids/<hash>.ids             line IDs a document ever had, up to a log entry (cache;
                                named by the blake3 hash of its path)
 ```
 
 - **Truth:** patch files, `log`, open proposals, sidecars. **Cache:**
-  `pristine/`, `pending/`, `ids/`, the sidecar's pointer-index section.
+  `pristine/`, `ids/`, the sidecar's pointer-index section. `pending/` is
+  neither: it holds only `teeka edit` copies, which may be the one copy of
+  someone's unstaged text.
 - The pristine is rebuildable by applying `log` in order, so it
   goes in `.stignore` and each machine builds its own. Syncthing then only
   ever merges sets of immutable patch files plus small text files.
@@ -269,9 +273,12 @@ above and come back when a use needs them:
 
 - Merge rules R1 to R4 and the scratch-channel approve (import is one
   writer; a stale proposal is refused, as now).
-- The verbs `edit`, `insert`, `swap`, `reorder`, `review`, `reindex`,
-  and `approve --max-behind N`. (`propose` came back as the way a tool
-  hands a folder of output over as one proposal.)
+- The verbs `insert`, `swap`, `reorder`, `review`, `reindex`, `edit
+  --quote`/`--ref`, and `approve --max-behind N`. (`propose` came back as
+  the way a tool hands a folder of output over as one proposal, and
+  `edit PATH` in `$EDITOR` as the way a person changes a note: the
+  pending copy lives only while the editor runs, so a copy saved later
+  is not picked up yet.)
 - Per-machine log files and proposal-ID prefixes (import runs on one
   machine).
 

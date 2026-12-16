@@ -4,7 +4,9 @@ Notes that cite their sources and flag when those sources change.
 
 Teeka keeps a folder of Markdown notes read-only. Every change to them, by
 you or by a tool, arrives as a proposal that you approve or deny, so the
-notes only ever hold text someone signed off on. Each note can cite the
+notes only ever hold text someone signed off on. To change a note
+yourself, `teeka edit` opens it in your editor and turns what you save
+into a proposal. Each note can cite the
 files, lines and commits it rests on, and `teeka check` tells you when a
 cited source has moved, changed or gone. For web pages and
 other sources teeka has no history of, `teeka reanchor` finds a quoted
@@ -115,6 +117,32 @@ where nothing differs from what is approved.
 $ teeka propose -m "Mark paper A, add paper B" ~/marked
 opened p2 "Mark paper A, add paper B": 1 new, 1 changed
 next: teeka approve p2 or teeka deny p2
+```
+
+### `teeka edit -m INTENT PATH` and `teeka edit PROPOSAL PATH`
+
+Edits one note by hand. Teeka copies its text to a writable file under
+`.teeka/pending/`, opens it in `$VISUAL` or `$EDITOR` (else `vi`), and
+when the editor exits, stages what you saved: on a new proposal with
+`-m INTENT`, or on an open proposal, starting from that proposal's text.
+The approved file is never written; approve the proposal to change it. A
+path teeka doesn't have yet becomes a new file.
+
+Nothing is staged, and no proposal opened, if you change nothing or the
+editor exits with an error (`:cq` in vim); if you saved before it
+exited with an error, the copy is kept as below. If what you saved cannot be
+staged (say, someone approved a change to the same note while your editor
+was open), the copy is kept and named: copy out what you need, remove it,
+and edit again. Teeka waits for the editor to exit, so a GUI editor needs
+its wait flag: `EDITOR="code --wait"`.
+
+```text
+$ teeka edit -m "Fix the date in paper A" research/paper-a.md
+opened p3 "Fix the date in paper A": research/paper-a.md changed
+next: teeka show p3, then teeka approve p3 or teeka deny p3
+$ teeka edit p3 research/paper-b.md
+added to p3: research/paper-b.md changed
+next: teeka show p3, then teeka approve p3 or teeka deny p3
 ```
 
 ### `teeka show PROPOSAL [PATH]`
