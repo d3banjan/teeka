@@ -19,17 +19,26 @@
 //! {"start": 12, "end": 27, "status": "moved", "via": "quote"}
 //! ```
 //!
-//! `start` and `end` are null when the span is orphaned. Offsets are code points.
-//! `copies` (how many separate copies of the quote the source held) is optional.
+//! `start` and `end` are null when the span is orphaned or ambiguous.
+//! Offsets are code points. `copies` (how many separate copies of the quote
+//! the source held) is optional.
+//!
+//! With history: a line `{"snapshot": "id", "text": "..."}` stores a
+//! snapshot and gets no answer; a case then names `"history": ["id", ...]`,
+//! the stored snapshots from the one the span was anchored in to the new
+//! one, oldest first, in place of `text`. `{"clear": true}` forgets every
+//! stored snapshot (no answer either).
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use teeka_cli::error::Error;
 use teeka_core::anchor::{
-    Options, Status, TextAnchor, TextPositionSelector, TextQuoteSelector, Via, reanchor,
+    Alignments, Options, Snapshot, Status, TextAnchor, TextPositionSelector, TextQuoteSelector,
+    Via, reanchor, reanchor_history,
 };
 use teeka_store::Store;
 
@@ -45,6 +54,19 @@ struct Case {
     /// Copies of the quote in the source snapshot, if the caller knows it.
     #[serde(default)]
     copies: Option<usize>,
+    /// The new snapshot, unless `history` names it.
+    #[serde(default)]
+    text: Option<String>,
+    /// Ids of stored snapshots, from the anchored one to the new one.
+    #[serde(default)]
+    history: Option<Vec<String>>,
+}
+
+/// A line that stores a snapshot for later cases' `history`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Stored {
+    snapshot: String,
     text: String,
 }
 
@@ -59,13 +81,31 @@ struct Answer {
 fn run() -> Result<(), Error> {
     let opts = Options::default();
     let mut out = io::stdout().lock();
+    let mut snapshots: HashMap<String, Snapshot> = HashMap::new();
+    let mut cache = Alignments::new();
     for (n, line) in io::stdin().lock().lines().enumerate() {
         let line = line.map_err(|e| format!("reading stdin: {e}"))?;
         if line.trim().is_empty() {
             continue;
         }
-        let c: Case = serde_json::from_str(&line)
-            .map_err(|e| Error::usage(format!("line {}: {e}", n + 1)))?;
+        let at = |e: String| Error::usage(format!("line {}: {e}", n + 1));
+        let value: serde_json::Value =
+            serde_json::from_str(&line).map_err(|e| at(e.to_string()))?;
+        if value.get("snapshot").is_some() {
+            let s: Stored = serde_json::from_value(value).map_err(|e| at(e.to_string()))?;
+            cache.forget(&s.snapshot);
+            snapshots.insert(s.snapshot.clone(), Snapshot::with_id(s.snapshot, s.text));
+            continue;
+        }
+        if value.get("clear").is_some() {
+            if value != serde_json::json!({"clear": true}) {
+                return Err(at("a clear line is exactly {\"clear\": true}".into()));
+            }
+            snapshots.clear();
+            cache.clear();
+            continue;
+        }
+        let c: Case = serde_json::from_value(value).map_err(|e| at(e.to_string()))?;
         let a = TextAnchor {
             source: String::new(),
             quote: TextQuoteSelector {
@@ -79,7 +119,24 @@ fn run() -> Result<(), Error> {
             },
             copies: c.copies,
         };
-        let r = reanchor(&a, &c.text, &opts);
+        let r = match (c.history, c.text) {
+            (Some(ids), None) => {
+                let history = ids
+                    .iter()
+                    .map(|id| {
+                        snapshots
+                            .get(id)
+                            .ok_or_else(|| at(format!("no stored snapshot {id:?}")))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                if history.is_empty() {
+                    return Err(at("history is empty".into()));
+                }
+                reanchor_history(&a, &history, &opts, &mut cache)
+            }
+            (None, Some(text)) => reanchor(&a, &text, &opts),
+            _ => return Err(at("give either text or history".into())),
+        };
         let ans = Answer {
             start: r.span.as_ref().map(|s| s.start),
             end: r.span.as_ref().map(|s| s.end),
