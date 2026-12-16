@@ -3,6 +3,10 @@
 > [!note] Status
 > Design note, 16 Dec 2026. Proposed, not decided. The open choices are at
 > the end; nothing here is built. Teeka core still never calls a model.
+>
+> Parked, 16 Dec 2026: no MCP server for now. Coding agents use the `teeka`
+> CLI plus a skill, so the runner below would be driven through the CLI.
+> Picked up again once that plugin ships.
 
 ## Summary
 
