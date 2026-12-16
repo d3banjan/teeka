@@ -4,4 +4,5 @@ pub mod check;
 pub mod import;
 pub mod propose;
 pub mod settings;
+pub mod show;
 pub mod workspace;
