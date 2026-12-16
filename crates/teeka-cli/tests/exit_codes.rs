@@ -319,3 +319,23 @@ fn a_source_changed_since_its_plan_names_a_command_that_runs_as_shown() {
         stderr(&out)
     );
 }
+
+#[test]
+fn help_and_version_succeed_on_stdout() {
+    let ws = tempfile::tempdir().unwrap();
+    for args in [&["--help"][..], &["-h"], &["help"]] {
+        let out = teeka(ws.path(), args);
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).starts_with("usage:\n"));
+    }
+    for args in [&["--version"][..], &["-V"]] {
+        let out = teeka(ws.path(), args);
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("teeka {}\n", env!("CARGO_PKG_VERSION"))
+        );
+    }
+    // Neither makes a workspace.
+    assert!(!ws.path().join(".teeka").exists());
+}
