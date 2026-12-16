@@ -8,7 +8,8 @@
 //! | 2    | `usage`     | fix the call                                 |
 //! | 3    | `not_found` | look it up (`teeka status` lists proposals)  |
 //! | 4    | `refused`   | run the command in `next`, or fix the state  |
-//! | 5    | `failed`    | stop and report: I/O, or a damaged store     |
+//! | 5    | `failed`    | stop and report: I/O, a damaged store, or a  |
+//! |      |             | source `teeka check` could not read          |
 //!
 //! These numbers are part of the interface: never renumber one.
 
