@@ -39,6 +39,94 @@ fn reanchor_jsonl_round_trip() {
     );
 }
 
+fn reanchor(input: &str) -> (bool, String, String) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_teeka"))
+        .arg("reanchor")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    (
+        out.status.success(),
+        String::from_utf8(out.stdout).unwrap(),
+        String::from_utf8(out.stderr).unwrap(),
+    )
+}
+
+#[test]
+fn reanchor_through_stored_snapshots() {
+    let (ok, out, _) = reanchor(concat!(
+        r#"{"snapshot":"r1","text":"one\ntwo cited\n"}"#,
+        "\n",
+        r#"{"snapshot":"r2","text":"one\nedit\ntwo cited\n"}"#,
+        "\n",
+        r##"{"snapshot":"r3","text":"# h\none\nedit\ntwo cited\n"}"##,
+        "\n",
+        r#"{"quote":"two cited","src_start":4,"src_end":13,"history":["r1","r2","r3"]}"#,
+        "\n",
+        r#"{"clear":true}"#,
+        "\n",
+    ));
+    assert!(ok);
+    // Snapshot and clear lines get no answer.
+    assert_eq!(
+        out,
+        concat!(
+            r#"{"start":13,"end":22,"status":"moved","via":"history"}"#,
+            "\n"
+        )
+    );
+}
+
+#[test]
+fn a_replaced_snapshot_is_diffed_afresh() {
+    let case = r#"{"quote":"world","src_start":6,"src_end":11,"history":["a","b"]}"#;
+    let (ok, out, err) = reanchor(
+        &[
+            r#"{"snapshot":"a","text":"hello world"}"#,
+            r#"{"snapshot":"b","text":"hello"}"#,
+            case,
+            r#"{"snapshot":"b","text":"hello there world and more"}"#,
+            case,
+        ]
+        .join("\n"),
+    );
+    assert!(ok, "{err}");
+    assert_eq!(
+        out,
+        concat!(
+            r#"{"start":null,"end":null,"status":"orphaned","via":"none"}"#,
+            "\n",
+            r#"{"start":12,"end":17,"status":"moved","via":"history"}"#,
+            "\n",
+        )
+    );
+}
+
+#[test]
+fn reanchor_rejects_unknown_or_cleared_snapshots() {
+    for input in [
+        r#"{"quote":"a","src_start":0,"src_end":1,"history":["r9"]}"#,
+        "{\"snapshot\":\"r1\",\"text\":\"a\"}\n{\"clear\":true}\n{\"quote\":\"a\",\"src_start\":0,\"src_end\":1,\"history\":[\"r1\"]}",
+        r#"{"quote":"a","src_start":0,"src_end":1,"text":"a","history":[]}"#,
+        r#"{"quote":"a","src_start":0,"src_end":1,"history":[]}"#,
+        r#"{"clear":false}"#,
+    ] {
+        let (ok, out, err) = reanchor(input);
+        assert!(!ok, "{input}");
+        assert!(out.is_empty(), "{input}");
+        assert!(err.starts_with("teeka: line "), "{err}");
+    }
+}
+
 #[test]
 fn bad_usage_exits_2() {
     let s = Command::new(env!("CARGO_BIN_EXE_teeka")).status().unwrap();
