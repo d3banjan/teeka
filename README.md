@@ -249,6 +249,23 @@ research/plan.md:12: warning: drifted quote: src/a.py (1 of 2 lines found in src
 What counts as a citation and how paths are found:
 [docs/check.md](docs/check.md).
 
+### `teeka flag`
+
+Puts a sticky note on a span of an approved note: a caveat, with what it
+cites. It needs no approval and changes no note; `teeka flags` lists open
+flags, and `teeka check` warns on the span and on every note that cites
+it. A `--blocker` flag fails `teeka check` until it is dismissed.
+
+```text
+$ teeka flag notes/plan.md#L2-L3 -m "the record says 0.23" --by agent
+f3a9c01b2d4
+$ teeka flags
+notes/plan.md#L2-L3  1 flag (agent)
+  f3a9c01b2d4 agent: the record says 0.23
+```
+
+More: [docs/flag.md](docs/flag.md).
+
 ### `teeka settings`
 
 Settings are typed keys with a default. Every change is a line in
@@ -336,7 +353,7 @@ when the program reading its output closes the pipe.)
 | Code | Meaning | What to do |
 | --- | --- | --- |
 | 0 | done | carry on |
-| 1 | `teeka check` found a broken citation | read its findings |
+| 1 | `teeka check` found a broken citation, an open blocker flag or an unreadable flag file | read its findings |
 | 2 | bad arguments | fix the call |
 | 3 | not found: a proposal, import plan, file or folder | look it up (`teeka status` lists open proposals) |
 | 4 | refused: the workspace, or what you gave teeka, blocks it; the message says if part of it already happened | run the command on the `next:` line, or fix what the message names |
@@ -344,15 +361,15 @@ when the program reading its output closes the pipe.)
 
 ### `--json`
 
-`teeka check`, `teeka show` and `teeka status` take `--json` for a
-program that wants structure rather than lines: one JSON document on
-stdout. The exit codes stay as above.
+`teeka check`, `teeka flags`, `teeka show` and `teeka status` take
+`--json` for a program that wants structure rather than lines: one JSON
+document on stdout. The exit codes stay as above.
 
 ```text
 $ teeka status --json
 {"files":[{"path":"notes/a.md","state":"unwritten"}],"proposals":[{"id":"p3","intent":"cite the 2024 survey"}]}
 $ teeka check --json
-{"findings":[{"breaks":true,"detail":"","line":2,"note":"plan.md","problem":"missing","reference":"gone.md"}],"unchecked":[]}
+{"findings":[{"breaks":true,"detail":"","line":2,"note":"plan.md","problem":"missing","reference":"gone.md"}],"unchecked":[],"unreadable_flags":[]}
 $ teeka show p3 --json
 {"approved_since":[],"files":[{"diff":"--- a/a.md\n...","kind":"changed","path":"a.md"}],"intent":"...","proposal":"p3"}
 ```
@@ -361,8 +378,9 @@ A file's `state` is `unwritten`, `changed_outside` or `missing`; a
 file's `kind` is `added` or `changed`; a finding's `problem` is
 `missing`, `absolute`, `outside`, `line_out_of_range`, `unknown_commit`,
 `changed`, `moved`, `deleted`, `untracked`, `added_later`,
-`drifted_quote` or `ignored`, and `breaks`
-says whether it fails the check. With `--json`, an error is one JSON
+`drifted_quote`, `ignored`, `flagged`, `blocker` or `rests_on_flagged`,
+and `breaks` says whether it fails the check. With `--json`, an error is
+one JSON
 object on stderr:
 
 ```text
@@ -416,6 +434,7 @@ Datasets, method and all numbers: [docs/benchmarks.md](docs/benchmarks.md).
 
 - [docs/import.md](docs/import.md): the import plan file and `SOURCE.md`
 - [docs/check.md](docs/check.md): what `teeka check` reads and reports
+- [docs/flag.md](docs/flag.md): flags, blockers and how they reach `teeka check`
 - [docs/reanchor.md](docs/reanchor.md): the `teeka reanchor` protocol
 - [docs/benchmarks.md](docs/benchmarks.md): correctness and speed
 - [docs/architecture.md](docs/architecture.md): crates, store and

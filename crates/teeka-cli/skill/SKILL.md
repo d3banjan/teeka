@@ -28,6 +28,9 @@ your other file tools. Teeka has no search command.
   citation no longer resolves. A warning, such as `changed` or
   `drifted_quote`, means the source moved on since the note was written,
   so verify the claim before you repeat it.
+- Run `teeka flags NOTE` before you rely on a note. Open flags are
+  caveats other readers raised; take them into account, and say so if
+  you repeat a flagged claim.
 - `teeka status --json` lists the open proposals and the files that are
   not as approved.
 
@@ -91,20 +94,29 @@ it at where the source is now, or say that the claim no longer holds.
 
 ## When something looks wrong
 
-You read more of the code and history than teeka does. When a note
-looks wrong, out of date, or at odds with the code or another note,
-even though `teeka check` passes, do not edit the note and do not only
-mention it in passing: propose the fix, with the evidence in the
-intent (`-m`), as in Proposing a change. If you are not sure enough to
-write the fix, propose the smallest change that says what you found
-and cites it, and tell the person the proposal id.
+You read more of the code and history than teeka does. If a claim does
+not hold up, even though `teeka check` passes (say a number that
+disagrees with the record it cites, or a decision whose premise no
+longer holds), do not edit the note: flag it. A flag needs no approval
+and changes no note; the person reviews flags later, in one sweep:
+
+```sh
+teeka flag notes/plan.md#L40-L44 --by <your agent name> \
+  -m "pass_rate here is 0.32, the record says 0.23" \
+  --cite records/run1/decision.json#results.pass_rate
+```
+
+Propose a change only when you can write the fix itself. If the problem
+means your work cannot safely go on, add `--blocker`, then stop and ask
+the person: `teeka check` fails until they resolve it. Never dismiss a
+flag, yours or another's, unless the person tells you to.
 
 ## Exit codes
 
 | Code | Meaning | Do next |
 | --- | --- | --- |
 | 0 | done | carry on |
-| 1 | `teeka check` found a broken citation | read the findings |
+| 1 | `teeka check` found a broken citation, an open blocker flag or an unreadable flag file | read the findings |
 | 2 | bad arguments | fix the command |
 | 3 | not found | look it up (`teeka status`) |
 | 4 | refused: the workspace, or what you gave teeka, blocks it | do what the message says, or run the command on the `next:` line |

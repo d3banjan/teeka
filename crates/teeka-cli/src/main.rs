@@ -160,6 +160,9 @@ const USAGE: &str = "usage:
   teeka edit PROPOSAL PATH
   teeka show PROPOSAL [PATH] [--json]
   teeka check [--json]
+  teeka flag PATH#Lx[-Ly] -m COMMENT [--cite REF]... [--by NAME] [--blocker]
+  teeka flag dismiss FLAG -m REASON [--by NAME]
+  teeka flags [PATH] [--json]
   teeka approve PROPOSAL
   teeka deny PROPOSAL
   teeka write
@@ -341,8 +344,13 @@ fn check(json: bool) -> ExitCode {
                 .collect();
             println!(
                 "{}",
-                json!({"findings": findings, "unchecked": report.unchecked})
+                json!({
+                    "findings": findings,
+                    "unchecked": report.unchecked,
+                    "unreadable_flags": report.unreadable_flags,
+                })
             );
+            unreadable_flags(&report.unreadable_flags);
             broken(&report)
         }
         Ok(report) => {
@@ -366,14 +374,211 @@ fn check(json: bool) -> ExitCode {
                     "teeka: source {s} could not be read; references into it were not checked"
                 );
             }
+            unreadable_flags(&report.unreadable_flags);
             broken(&report)
         }
     }
 }
 
-/// 1 if any citation in `report` is broken, else 0.
+/// Names, on stderr, each flag file that was left out as unreadable.
+fn unreadable_flags(files: &[String]) {
+    for f in files {
+        eprintln!(
+            "teeka: flag file {} could not be read; left out",
+            one_line(f)
+        );
+    }
+}
+
+/// The options of `teeka flag`: `-m`, repeated `--cite`, `--by`,
+/// `--blocker`, and the one word left over.
+struct FlagArgs<'a> {
+    word: Option<&'a str>,
+    message: Option<&'a str>,
+    cites: Vec<String>,
+    by: Option<String>,
+    blocker: bool,
+}
+
+fn flag_args<'a>(args: &[&'a str]) -> Result<FlagArgs<'a>, Error> {
+    let mut f = FlagArgs {
+        word: None,
+        message: None,
+        cites: Vec::new(),
+        by: None,
+        blocker: false,
+    };
+    let mut it = args.iter();
+    while let Some(&a) = it.next() {
+        let mut value = || {
+            it.next()
+                .copied()
+                .ok_or_else(|| Error::usage(format!("{a} needs a value\n{USAGE}")))
+        };
+        match a {
+            "-m" if f.message.is_none() => f.message = Some(value()?),
+            "--cite" => f.cites.push(value()?.to_string()),
+            "--by" if f.by.is_none() => f.by = Some(value()?.to_string()),
+            "--blocker" if !f.blocker => f.blocker = true,
+            w if f.word.is_none() && !w.starts_with('-') => f.word = Some(w),
+            _ => return Err(Error::usage(USAGE)),
+        }
+    }
+    // Who flags: `--by`, else $TEEKA_AUTHOR, else the login name.
+    f.by = f.by.or_else(|| {
+        ["TEEKA_AUTHOR", "USER", "USERNAME"]
+            .iter()
+            .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
+    });
+    Ok(f)
+}
+
+/// `teeka flag PATH#Lx[-Ly] -m COMMENT ...`: prints the new flag's id.
+fn flag(args: &[&str]) -> Result<(), Error> {
+    let f = flag_args(args)?;
+    let Some(word) = f.word else {
+        return Err(Error::usage(USAGE));
+    };
+    let Some(message) = f.message else {
+        return Err(Error::usage(format!(
+            "a flag needs a comment: -m COMMENT\n{USAGE}"
+        )));
+    };
+    // Digits only: `parse` alone would take `+1`.
+    let number = |n: &str| {
+        (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| n.parse::<usize>().ok())
+            .flatten()
+    };
+    let (path, lines) = word
+        .rsplit_once("#L")
+        .and_then(|(p, spec)| {
+            let (a, b) = spec
+                .split_once("-L")
+                .or(spec.split_once('-'))
+                .unwrap_or((spec, spec));
+            Some((p, number(a)?..=number(b)?))
+        })
+        .ok_or_else(|| Error::usage(format!("not a span (PATH#L12 or PATH#L12-L14): {word}")))?;
+    let by = f.by.unwrap_or_default();
+    let added = teeka_cli::flag::add(
+        Path::new("."),
+        path,
+        lines,
+        message,
+        &f.cites,
+        &by,
+        f.blocker,
+    )?;
+    println!("{}", added.id);
+    Ok(())
+}
+
+/// `teeka flag dismiss FLAG -m REASON [--by NAME]`.
+fn dismiss_flag(args: &[&str]) -> Result<(), Error> {
+    let f = flag_args(args)?;
+    let (Some(id), [], false) = (f.word, &f.cites[..], f.blocker) else {
+        return Err(Error::usage(USAGE));
+    };
+    let Some(reason) = f.message else {
+        return Err(Error::usage(format!(
+            "a dismissal needs a reason: -m REASON\n{USAGE}"
+        )));
+    };
+    teeka_cli::flag::dismiss(Path::new("."), id, &f.by.unwrap_or_default(), reason)
+}
+
+/// `teeka flags [PATH]`: the open flags, by span; with `json`, every
+/// flag with where it stands.
+fn list_flags(path: Option<&str>, json: bool) -> Result<(), Error> {
+    use teeka_cli::flag::State;
+    let all = teeka_cli::flag::list(Path::new("."), path)?;
+    unreadable_flags(&all.unreadable);
+    let listed = &all.listed;
+    if json {
+        let flags: Vec<_> = listed
+            .iter()
+            .map(|l| {
+                let mut v = json!({
+                    "id": l.flag.id,
+                    "path": l.flag.path,
+                    "lines": l.lines.as_ref().map(|r| [*r.start(), *r.end()]),
+                    "state": l.state.key(),
+                    "blocker": l.flag.blocker,
+                    "by": l.flag.by,
+                    "at": l.flag.at,
+                    "comment": l.flag.comment,
+                    "cites": l.flag.cites,
+                    "quote": l.flag.quote,
+                });
+                if let State::Dismissed { by, reason } = &l.state {
+                    v["dismissed"] = json!({"by": by, "reason": reason});
+                }
+                v
+            })
+            .collect();
+        println!(
+            "{}",
+            json!({ "flags": flags, "unreadable": all.unreadable })
+        );
+        return Ok(());
+    }
+    // One group per span, in the order spans first appear; flags on
+    // a span count together whatever was flagged between them.
+    let mut groups: Vec<Vec<&teeka_cli::flag::Listed>> = Vec::new();
+    for l in listed.iter().filter(|l| l.state == State::Open) {
+        match groups
+            .iter_mut()
+            .find(|g| g[0].flag.path == l.flag.path && g[0].lines == l.lines)
+        {
+            Some(g) => g.push(l),
+            None => groups.push(vec![l]),
+        }
+    }
+    for group in &groups {
+        let path = &group[0].flag.path;
+        let mut by: Vec<&str> = Vec::new();
+        for l in group {
+            if !by.contains(&l.flag.by.as_str()) {
+                by.push(&l.flag.by);
+            }
+        }
+        let r = group[0].lines.clone().expect("an open flag has lines");
+        let blocker = if group.iter().any(|l| l.flag.blocker) {
+            ", blocker"
+        } else {
+            ""
+        };
+        let s = if group.len() == 1 { "" } else { "s" };
+        println!(
+            "{}#L{}-L{}  {} flag{s} ({}){blocker}",
+            one_line(path),
+            r.start(),
+            r.end(),
+            group.len(),
+            one_line(&by.join(", "))
+        );
+        for l in group {
+            let mark = if l.flag.blocker { " (blocker)" } else { "" };
+            println!(
+                "  {} {}{mark}: {}",
+                l.flag.id,
+                one_line(&l.flag.by),
+                one_line(&l.flag.comment)
+            );
+            for c in &l.flag.cites {
+                println!("    cites {}", one_line(c));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 1 if any citation in `report` is broken or a flag file unreadable,
+/// else 0.
 fn broken(report: &teeka_cli::check::Report) -> ExitCode {
-    if report.findings.iter().any(|f| f.problem.breaks()) {
+    // A flag file that cannot be read may have been a blocker.
+    if report.findings.iter().any(|f| f.problem.breaks()) || !report.unreadable_flags.is_empty() {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
@@ -690,7 +895,7 @@ fn fail(e: &Error, json: bool) -> ExitCode {
 }
 
 /// The commands that take `--json`.
-const JSON_COMMANDS: [&str; 3] = ["check", "show", "status"];
+const JSON_COMMANDS: [&str; 4] = ["check", "flags", "show", "status"];
 
 fn main() -> ExitCode {
     // Output piped into `head` ends the run quietly, as other Unix tools
@@ -701,11 +906,12 @@ fn main() -> ExitCode {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // `--json` may stand anywhere, except as the value of `-m`.
+    // `--json` may stand anywhere, except as the value of an option.
     let mut flags = 0;
     let mut kept = Vec::new();
     for (i, a) in args.iter().enumerate() {
-        if a == "--json" && (i == 0 || args[i - 1] != "-m") {
+        let is_value = i > 0 && ["-m", "--cite", "--by"].contains(&args[i - 1].as_str());
+        if a == "--json" && !is_value {
             flags += 1;
         } else {
             kept.push(a.as_str());
@@ -741,6 +947,10 @@ fn main() -> ExitCode {
         ["show", p] => show(p, None, json),
         ["show", p, path] => show(p, Some(path), json),
         ["check"] => return check(json),
+        ["flag", "dismiss", rest @ ..] => dismiss_flag(rest),
+        ["flag", rest @ ..] => flag(rest),
+        ["flags"] => list_flags(None, json),
+        ["flags", path] => list_flags(Some(path), json),
         ["approve", p] => approve(p),
         ["deny", p] => deny(p),
         ["write"] => write(),

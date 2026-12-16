@@ -149,6 +149,8 @@ pub fn approve(workspace: &Path, p: ProposalId) -> Result<Vec<String>, Error> {
             return Err(e.into());
         }
     }
+    // Flags whose lines this approval changed close now, for good.
+    let closed = crate::flag::close_broken(&store);
     let mut finish = || -> Result<(), String> {
         for (path, tmp, text) in &staged {
             let approved = store
@@ -179,6 +181,12 @@ pub fn approve(workspace: &Path, p: ProposalId) -> Result<Vec<String>, Error> {
         ))
         .next("teeka write"));
     }
+    closed.map_err(|e| {
+        Error::from(format!(
+            "{p} is approved and written, but its flags could not be closed: {}",
+            e.message
+        ))
+    })?;
     Ok(paths)
 }
 

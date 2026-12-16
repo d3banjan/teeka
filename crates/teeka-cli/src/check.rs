@@ -14,8 +14,9 @@ use crate::import::{self, Action};
 use pulldown_cmark::{
     CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd, TextMergeWithOffset,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::rc::Rc;
@@ -910,6 +911,7 @@ pub fn check(workspace: &Path) -> Result<Report, String> {
         store: &store,
         ws,
         texts: HashMap::new(),
+        edges: Vec::new(),
     };
     let mut findings = Vec::new();
     for note in notes {
@@ -920,13 +922,15 @@ pub fn check(workspace: &Path) -> Result<Report, String> {
         let import = imports.iter_mut().find(|i| i.holds(note));
         findings.extend(checker.note(note, &text, import));
     }
+    let flags = crate::flag::listed(&store).map_err(|e| e.to_string())?;
+    findings.extend(flagged(&flags.listed, &checker.edges));
     findings.sort_by(|a, b| (&a.note, a.line).cmp(&(&b.note, b.line)));
     unchecked.sort();
     unchecked.dedup();
     Ok(Report {
         findings,
         unchecked,
-        unreadable_flags: Vec::new(),
+        unreadable_flags: flags.unreadable,
     })
 }
 
@@ -954,8 +958,9 @@ struct Files {
     names: HashMap<String, Vec<String>>,
     /// Base name to the folders that have it, sorted.
     dir_names: HashMap<String, Vec<String>>,
-    /// Lower-case base names without a note extension, for wikilinks.
-    wiki: HashSet<String>,
+    /// Lower-case base names without a note extension, for wikilinks,
+    /// to the paths that have them, sorted.
+    wiki: HashMap<String, Vec<String>>,
 }
 
 impl Files {
@@ -965,7 +970,7 @@ impl Files {
             dirs: HashSet::new(),
             names: HashMap::new(),
             dir_names: HashMap::new(),
-            wiki: HashSet::new(),
+            wiki: HashMap::new(),
         };
         for p in paths {
             let mut d = p.as_str();
@@ -977,11 +982,16 @@ impl Files {
                 d = parent;
             }
             let name = base(&p);
-            f.wiki.insert(wiki_name(name));
+            f.wiki.entry(wiki_name(name)).or_default().push(p.clone());
             f.names.entry(name.to_string()).or_default().push(p.clone());
             f.files.insert(p);
         }
-        for paths in f.names.values_mut().chain(f.dir_names.values_mut()) {
+        for paths in f
+            .names
+            .values_mut()
+            .chain(f.dir_names.values_mut())
+            .chain(f.wiki.values_mut())
+        {
             paths.sort();
         }
         f
@@ -1066,6 +1076,21 @@ struct Checker<'a> {
     store: &'a Store,
     ws: Files,
     texts: HashMap<String, Option<Rc<Text>>>,
+    /// Citations of workspace files, for flags to travel along.
+    edges: Vec<Edge>,
+}
+
+/// One citation of a workspace file.
+struct Edge {
+    note: String,
+    line: usize,
+    /// Its last line in `note`: past `line` for a quoting block, whose
+    /// every line rests on what it quotes.
+    last: usize,
+    reference: String,
+    target: String,
+    /// The lines it cites; `None` for the whole file.
+    lines: Option<RangeInclusive<usize>>,
 }
 
 impl Checker<'_> {
@@ -1226,14 +1251,30 @@ impl Checker<'_> {
                             let src_has = import
                                 .as_deref()
                                 .and_then(|i| i.source.as_ref())
-                                .is_some_and(|s| s.files.wiki.contains(&name));
+                                .is_some_and(|s| s.files.wiki.contains_key(&name));
                             let unreadable = import.as_deref().is_some_and(|i| i.source.is_none());
                             // Note names cannot hold `[`, `]` or `^`: such a
                             // "wikilink" is text, like `[[1, 2], [3, 4]]`.
                             let text = dest_url.contains(['[', ']', '^']);
+                            let notes = (!name.is_empty() && !text)
+                                .then(|| self.ws.wiki.get(&name))
+                                .flatten();
+                            // A wikilink names a whole note (a heading or
+                            // block in it is not a line range), and every
+                            // note by that name, as it cannot say which.
+                            for p in notes.into_iter().flatten() {
+                                self.edges.push(Edge {
+                                    note: note.to_string(),
+                                    line: n,
+                                    last: n,
+                                    reference: dest_url.trim_end_matches('\\').to_string(),
+                                    target: p.clone(),
+                                    lines: None,
+                                });
+                            }
                             if !name.is_empty()
                                 && !text
-                                && !self.ws.wiki.contains(&name)
+                                && notes.is_none()
                                 && !src_has
                                 && !unreadable
                             {
@@ -1337,6 +1378,7 @@ impl Checker<'_> {
                 Event::End(TagEnd::CodeBlock) => {
                     in_code = false;
                     if let Some((start, quotes, body)) = block.take() {
+                        let end = line_of(range.end.saturating_sub(1));
                         let (path, lines) = split_range(&quotes);
                         let found = |problem, detail: &str| Finding {
                             note: note.to_string(),
@@ -1357,6 +1399,7 @@ impl Checker<'_> {
                                 lines,
                                 rooted: false,
                             };
+                            let edges = self.edges.len();
                             out.extend(self.cite(
                                 note,
                                 &quotes,
@@ -1366,6 +1409,9 @@ impl Checker<'_> {
                                 start,
                                 Some((&body, lines)),
                             ));
+                            for e in &mut self.edges[edges..] {
+                                e.last = end;
+                            }
                         }
                     }
                 }
@@ -1439,6 +1485,16 @@ impl Checker<'_> {
                     .is_some_and(|s| s.files.files.contains(p)),
             ),
         };
+        if let Target::Workspace(p) = &target {
+            self.edges.push(Edge {
+                note: note.to_string(),
+                line: n,
+                last: n,
+                reference: shown.to_string(),
+                target: p.clone(),
+                lines: cite.lines.filter(|&(a, _)| a > 0).map(|(a, b)| a..=b),
+            });
+        }
         // `:0` names the whole file.
         if let Some((_, line)) = cite.lines.filter(|&(_, l)| l > 0) {
             if let Some(text) = self.text(&target, import) {
@@ -1759,6 +1815,98 @@ fn prose_words(text: &str) -> impl Iterator<Item = &str> {
 fn prose_cite(word: &str) -> Option<Cite> {
     let cite = code_cite(word)?;
     (!word.ends_with('/')).then_some(cite)
+}
+
+/// Open flags, one finding per flagged span, and a finding for every
+/// citation that rests on one: of its lines (or of the whole note), or of
+/// a citation that does in turn.
+fn flagged(flags: &[crate::flag::Listed], edges: &[Edge]) -> Vec<Finding> {
+    // Per span: its authors, and whether any of them flagged a blocker.
+    let mut spans: BTreeMap<(String, usize, usize), (Vec<String>, bool)> = BTreeMap::new();
+    for l in flags {
+        if let Some(r) = &l.lines {
+            let (by, blocker) = spans
+                .entry((l.flag.path.clone(), *r.start(), *r.end()))
+                .or_default();
+            *blocker |= l.flag.blocker;
+            if !by.contains(&l.flag.by) {
+                by.push(l.flag.by.clone());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    // Each path's flagged lines, with the flagged span they trace back to
+    // and whether a blocker holds it.
+    let mut tainted: HashMap<String, Vec<(RangeInclusive<usize>, String, bool)>> = HashMap::new();
+    for ((path, a, b), (by, blocker)) in &spans {
+        let span = format!("{path}#L{a}-L{b}");
+        out.push(Finding {
+            note: path.clone(),
+            line: *a,
+            problem: if *blocker {
+                Problem::Blocker
+            } else {
+                Problem::Flagged
+            },
+            reference: span.clone(),
+            detail: format!("by {}", by.join(", ")),
+        });
+        // What a citation resting on it names: the span, and whether a
+        // blocker holds it.
+        let traced = if *blocker {
+            format!("{span}, a blocker")
+        } else {
+            span
+        };
+        tainted
+            .entry(path.clone())
+            .or_default()
+            .push((*a..=*b, traced, *blocker));
+    }
+    let mut done = vec![false; edges.len()];
+    // Blockers travel first, so a citation resting on both a blocker and
+    // a caveat always names the blocker, however the paths interleave.
+    for blockers_only in [true, false] {
+        loop {
+            let mut more = false;
+            for (e, done) in edges.iter().zip(done.iter_mut()) {
+                if *done {
+                    continue;
+                }
+                let hit = tainted.get(&e.target).and_then(|t| {
+                    t.iter()
+                        .filter(|(r, _, blocker)| {
+                            (*blocker || !blockers_only)
+                                && e.lines
+                                    .as_ref()
+                                    .is_none_or(|l| l.start() <= r.end() && r.start() <= l.end())
+                        })
+                        .max_by_key(|(_, _, blocker)| *blocker)
+                });
+                let Some((_, span, blocker)) = hit else {
+                    continue;
+                };
+                let (span, blocker) = (span.clone(), *blocker);
+                *done = true;
+                more = true;
+                out.push(Finding {
+                    note: e.note.clone(),
+                    line: e.line,
+                    problem: Problem::RestsOnFlagged,
+                    reference: e.reference.clone(),
+                    detail: span.clone(),
+                });
+                tainted
+                    .entry(e.note.clone())
+                    .or_default()
+                    .push((e.line..=e.last, span, blocker));
+            }
+            if !more {
+                break;
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
