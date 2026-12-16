@@ -39,6 +39,16 @@ impl Class {
             Class::Failed => 5,
         }
     }
+
+    /// Its name in `--json` output.
+    pub fn name(self) -> &'static str {
+        match self {
+            Class::Usage => "usage",
+            Class::NotFound => "not_found",
+            Class::Refused => "refused",
+            Class::Failed => "failed",
+        }
+    }
 }
 
 /// An error a teeka command reports.

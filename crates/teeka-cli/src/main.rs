@@ -22,6 +22,7 @@
 //! `copies` (how many separate copies of the quote the source held) is optional.
 
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::process::ExitCode;
@@ -99,12 +100,12 @@ const USAGE: &str = "usage:
   teeka propose -m INTENT DIR
   teeka edit -m INTENT PATH
   teeka edit PROPOSAL PATH
-  teeka show PROPOSAL [PATH]
-  teeka check
+  teeka show PROPOSAL [PATH] [--json]
+  teeka check [--json]
   teeka approve PROPOSAL
   teeka deny PROPOSAL
   teeka write
-  teeka status
+  teeka status [--json]
   teeka settings show [KEY]
   teeka settings get KEY
   teeka settings set KEY VALUE -m WHY
@@ -205,11 +206,34 @@ fn edit(target: teeka_cli::edit::Target, path: &str) -> Result<(), Error> {
 
 /// `teeka show P [PATH]`: the intent, the files with what happens to
 /// each, then each diff. A file approving would be refused for goes to
-/// stderr.
-fn show(p: &str, only: Option<&str>) -> Result<(), Error> {
+/// stderr. With `json`, all of it as one JSON document.
+fn show(p: &str, only: Option<&str>, json: bool) -> Result<(), Error> {
     use teeka_cli::show::Kind;
     let p = proposal_id(p)?;
     let shown = teeka_cli::show::show(Path::new("."), p, only)?;
+    if json {
+        let files: Vec<_> = shown
+            .files
+            .iter()
+            .map(|f| {
+                let kind = match f.kind {
+                    Kind::Added => "added",
+                    Kind::Changed => "changed",
+                };
+                json!({"path": f.path, "kind": kind, "diff": f.diff})
+            })
+            .collect();
+        println!(
+            "{}",
+            json!({
+                "proposal": p.to_string(),
+                "intent": shown.intent,
+                "files": files,
+                "approved_since": shown.approved_since,
+            })
+        );
+        return Ok(());
+    }
     for path in &shown.approved_since {
         eprintln!(
             "teeka: {} was approved by another proposal since {p} was opened; \
@@ -232,12 +256,33 @@ fn show(p: &str, only: Option<&str>) -> Result<(), Error> {
     Ok(())
 }
 
-/// `teeka check`: one line per problem on stdout; exits 1 if any
-/// citation is broken (a warning alone does not fail), and as any error
-/// does if it could not run.
-fn check() -> ExitCode {
+/// `teeka check`: one line per problem on stdout, or with `json` one
+/// JSON document; exits 1 if any citation is broken (a warning alone
+/// does not fail), and as any error does if it could not run.
+fn check(json: bool) -> ExitCode {
     match teeka_cli::check::check(Path::new(".")) {
-        Err(e) => fail(&e.into()),
+        Err(e) => fail(&e.into(), json),
+        Ok(report) if json => {
+            let findings: Vec<_> = report
+                .findings
+                .iter()
+                .map(|f| {
+                    json!({
+                        "note": f.note,
+                        "line": f.line,
+                        "problem": f.problem.key(),
+                        "breaks": f.problem.breaks(),
+                        "reference": f.reference,
+                        "detail": f.detail,
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                json!({"findings": findings, "unchecked": report.unchecked})
+            );
+            broken(&report)
+        }
         Ok(report) => {
             for f in &report.findings {
                 let detail = if f.detail.is_empty() {
@@ -259,12 +304,17 @@ fn check() -> ExitCode {
                     "teeka: source {s} could not be read; references into it were not checked"
                 );
             }
-            if report.findings.iter().any(|f| f.problem.breaks()) {
-                ExitCode::FAILURE
-            } else {
-                ExitCode::SUCCESS
-            }
+            broken(&report)
         }
+    }
+}
+
+/// 1 if any citation in `report` is broken, else 0.
+fn broken(report: &teeka_cli::check::Report) -> ExitCode {
+    if report.findings.iter().any(|f| f.problem.breaks()) {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
     }
 }
 
@@ -299,10 +349,33 @@ fn write() -> Result<(), Error> {
     Ok(())
 }
 
-/// `teeka status`: open proposals, then files not as approved.
-fn status() -> Result<(), Error> {
+/// `teeka status`: open proposals, then files not as approved; with
+/// `json`, as one JSON document.
+fn status(json: bool) -> Result<(), Error> {
     use teeka_cli::workspace::FileState;
     let s = teeka_cli::workspace::status(Path::new("."))?;
+    if json {
+        let proposals: Vec<_> = s
+            .proposals
+            .iter()
+            .map(|(p, intent)| json!({"id": p.to_string(), "intent": intent}))
+            .collect();
+        let files: Vec<_> = s
+            .files
+            .iter()
+            .map(|(path, state)| {
+                let state = match state {
+                    FileState::Clean => "clean",
+                    FileState::Unbaked => "unwritten",
+                    FileState::External => "changed_outside",
+                    FileState::Missing => "missing",
+                };
+                json!({"path": path, "state": state})
+            })
+            .collect();
+        println!("{}", json!({"proposals": proposals, "files": files}));
+        return Ok(());
+    }
     for (p, intent) in &s.proposals {
         println!("{p}\topen\t{}", one_line(intent));
     }
@@ -475,24 +548,61 @@ fn settings(args: &[&str]) -> Result<(), Error> {
 }
 
 /// Report `e` on stderr: its message, then the command to run next if
-/// there is one. Returns its class's exit code.
-fn fail(e: &Error) -> ExitCode {
-    eprintln!("teeka: {}", safe_lines(&e.message));
-    // Printed as it is, so it runs as shown; one that would need
-    // escaping to print safely is left out rather than shown wrong.
-    let printable = |n: &&String| {
-        !n.chars()
-            .any(|c| c.is_control() || teeka_cli::show::hidden(c))
-    };
-    if let Some(next) = e.next.as_ref().filter(printable) {
-        eprintln!("next: {next}");
+/// there is one; with `json`, as one JSON object. Returns its class's
+/// exit code.
+fn fail(e: &Error, json: bool) -> ExitCode {
+    if json {
+        let mut error = json!({"class": e.class.name(), "message": e.message});
+        if let Some(next) = &e.next {
+            error["next"] = json!(next);
+        }
+        eprintln!("{}", json!({ "error": error }));
+    } else {
+        eprintln!("teeka: {}", safe_lines(&e.message));
+        // Printed as it is, so it runs as shown; one that would need
+        // escaping to print safely is left out rather than shown wrong.
+        let printable = |n: &&String| {
+            !n.chars()
+                .any(|c| c.is_control() || teeka_cli::show::hidden(c))
+        };
+        if let Some(next) = e.next.as_ref().filter(printable) {
+            eprintln!("next: {next}");
+        }
     }
     ExitCode::from(e.class.exit_code())
 }
 
+/// The commands that take `--json`.
+const JSON_COMMANDS: [&str; 3] = ["check", "show", "status"];
+
 fn main() -> ExitCode {
+    // Output piped into `head` ends the run quietly, as other Unix tools
+    // do, rather than panicking on the closed pipe.
+    #[cfg(unix)]
+    // SAFETY: called first, before any thread or output exists.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    // `--json` may stand anywhere, except as the value of `-m`.
+    let mut flags = 0;
+    let mut kept = Vec::new();
+    for (i, a) in args.iter().enumerate() {
+        if a == "--json" && (i == 0 || args[i - 1] != "-m") {
+            flags += 1;
+        } else {
+            kept.push(a.as_str());
+        }
+    }
+    let json = flags > 0;
+    let args = kept;
+    if flags > 1 {
+        return fail(&Error::usage("give --json once"), true);
+    }
+    if json && !args.first().is_some_and(|c| JSON_COMMANDS.contains(c)) {
+        let message = format!("--json is for teeka {}", JSON_COMMANDS.join(", teeka "));
+        return fail(&Error::usage(message), true);
+    }
     let result = match args.as_slice() {
         ["reanchor"] => run(),
         ["import", rest @ ..] => import(rest),
@@ -503,25 +613,22 @@ fn main() -> ExitCode {
         ["edit", p, path] if !p.starts_with('-') && !path.starts_with('-') => {
             proposal_id(p).and_then(|p| edit(teeka_cli::edit::Target::Open(p), path))
         }
-        ["show", p] => show(p, None),
-        ["show", p, path] => show(p, Some(path)),
-        ["check"] => return check(),
+        ["show", p] => show(p, None, json),
+        ["show", p, path] => show(p, Some(path), json),
+        ["check"] => return check(json),
         ["approve", p] => approve(p),
         ["deny", p] => deny(p),
         ["write"] => write(),
-        ["status"] => status(),
+        ["status"] => status(json),
         ["settings", rest @ ..] => settings(rest),
         // Scaffolding: #13 refits tuned settings from logged cases here.
         ["tune"] => Err(Error::from(
             "teeka tune is not implemented yet (d3banjan/teeka#13)",
         )),
-        _ => {
-            eprintln!("{USAGE}");
-            return ExitCode::from(2);
-        }
+        _ => Err(Error::usage(USAGE)),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
-        Err(e) => fail(&e),
+        Err(e) => fail(&e, json),
     }
 }
