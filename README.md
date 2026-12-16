@@ -80,6 +80,9 @@ approved p2; wrote 1 files, read-only
 
 ## Commands
 
+`teeka --help` prints the usage and `teeka --version` the version, both
+on stdout with exit 0.
+
 ### `teeka import plan SOURCE --into DIR`
 
 Plans bringing a git repository's notes into the workspace under `DIR`.

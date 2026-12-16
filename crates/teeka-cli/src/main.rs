@@ -114,7 +114,9 @@ const USAGE: &str = "usage:
   teeka settings history KEY
   teeka install --project [--agents-md]
   teeka install --user
-  teeka tune (not implemented yet)";
+  teeka tune (not implemented yet)
+  teeka --help
+  teeka --version";
 
 /// `teeka import ...`, run in the current directory as the workspace.
 fn import(args: &[&str]) -> Result<(), Error> {
@@ -662,6 +664,14 @@ fn main() -> ExitCode {
         return fail(&Error::usage(message), true);
     }
     let result = match args.as_slice() {
+        ["--help" | "-h" | "help"] if !json => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        ["--version" | "-V"] if !json => {
+            println!("teeka {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         ["reanchor"] => run(),
         ["import", rest @ ..] => import(rest),
         ["propose", "-m", intent, from] | ["propose", from, "-m", intent] => propose(intent, from),
