@@ -106,6 +106,7 @@ fn check_gives_each_finding_and_fails_on_a_broken_one() {
                 "reference": "c.md", "detail": "",
             }],
             "unchecked": [],
+            "unreadable_flags": [],
         })
     );
 }
@@ -118,7 +119,7 @@ fn a_clean_check_is_an_empty_report() {
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert_eq!(
         parsed(&out.stdout),
-        json!({"findings": [], "unchecked": []})
+        json!({"findings": [], "unchecked": [], "unreadable_flags": []})
     );
 }
 

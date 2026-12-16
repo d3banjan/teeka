@@ -55,6 +55,13 @@ pub enum Problem {
     /// sits in that git ignores (generated output, say): it can be read,
     /// not verified.
     Ignored,
+    /// A span with open flags (`teeka flag`): caveats someone raised.
+    Flagged,
+    /// A span with an open blocker flag: someone found a problem that
+    /// needs review now, not in the next sweep.
+    Blocker,
+    /// A citation of a flagged span, or of a citation that rests on one.
+    RestsOnFlagged,
 }
 
 impl Problem {
@@ -73,6 +80,9 @@ impl Problem {
             Problem::AddedLater => "added to the source after import",
             Problem::DriftedQuote => "drifted quote",
             Problem::Ignored => "ignored by git",
+            Problem::Flagged => "flagged",
+            Problem::Blocker => "blocker",
+            Problem::RestsOnFlagged => "rests on a flagged span",
         }
     }
 
@@ -91,6 +101,9 @@ impl Problem {
             Problem::AddedLater => "added_later",
             Problem::DriftedQuote => "drifted_quote",
             Problem::Ignored => "ignored",
+            Problem::Flagged => "flagged",
+            Problem::Blocker => "blocker",
+            Problem::RestsOnFlagged => "rests_on_flagged",
         }
     }
 
@@ -100,7 +113,11 @@ impl Problem {
     pub fn breaks(self) -> bool {
         matches!(
             self,
-            Problem::Missing | Problem::Absolute | Problem::Outside | Problem::LineOutOfRange
+            Problem::Missing
+                | Problem::Absolute
+                | Problem::Outside
+                | Problem::LineOutOfRange
+                | Problem::Blocker
         )
     }
 }
@@ -127,6 +144,8 @@ pub struct Report {
     /// Sources that could not be read (moved, or not a git repository
     /// here): references into them were not checked.
     pub unchecked: Vec<String>,
+    /// Flag files that could not be read; their flags were left out.
+    pub unreadable_flags: Vec<String>,
 }
 
 /// File name endings that make inline code a file citation. A folder is
@@ -907,6 +926,7 @@ pub fn check(workspace: &Path) -> Result<Report, String> {
     Ok(Report {
         findings,
         unchecked,
+        unreadable_flags: Vec::new(),
     })
 }
 
