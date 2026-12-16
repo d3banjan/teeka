@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 blake3 = "1"
+imara-diff = "0.1.8"
 jiff = "0.2"
 teeka-core = { path = "../teeka-core" }
 teeka-settings = { path = "../teeka-settings" }

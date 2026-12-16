@@ -117,6 +117,26 @@ opened p2 "Mark paper A, add paper B": 1 new, 1 changed
 next: teeka approve p2 or teeka deny p2
 ```
 
+### `teeka show PROPOSAL [PATH]`
+
+Shows what a proposal would change, to read before you approve it: its
+intent, its files (new or changed), then a unified diff of each against
+the approved text, as git prints one. With `PATH`, only that file. If a
+file it changes was approved by another proposal since it was opened,
+it says so on stderr: approving it will be refused.
+
+```text
+$ teeka show p3
+p3: Fix the date in paper A
+research/paper-a.md	changed
+
+--- a/research/paper-a.md
++++ b/research/paper-a.md
+@@ -3 +3 @@
+-Published 2019.
++Published 2021.
+```
+
 ### `teeka approve PROPOSAL`
 
 Approves a proposal and writes its files, read-only. It refuses if a file

@@ -1060,8 +1060,7 @@ impl Store {
         let log = self.log()?;
         let since = log.get(proposal.base..).ok_or(Error::BadProposal(p))?;
         let logged_before = log.len();
-        let ours = self.files_touched(&proposal.patches)?;
-        if !self.files_touched(since)?.is_disjoint(&ours) {
+        if !self.touched_since(&proposal, since)?.is_empty() {
             return Err(Error::NeedsMerge(p));
         }
         let txn = self.txn()?;
@@ -1197,6 +1196,41 @@ impl Store {
             }
         }
         Ok(paths)
+    }
+
+    /// The files proposal `p` changes that a patch approved since it was
+    /// opened changes too, sorted: [`Store::approve`] refuses `p` while
+    /// there are any, since merging is not supported yet.
+    pub fn approved_since(&self, p: ProposalId) -> Result<Vec<String>> {
+        let proposal = self.proposal(p)?;
+        let log = self.log()?;
+        let since = log.get(proposal.base..).ok_or(Error::BadProposal(p))?;
+        let both = self.touched_since(&proposal, since)?;
+        let ours = self.changed_paths(p)?;
+        let txn = self.txn()?;
+        let mut paths = Vec::new();
+        for path in ours {
+            if both.contains(&file_key_in(&txn, &path)?) {
+                paths.push(path);
+            }
+        }
+        Ok(paths)
+    }
+
+    /// The files (by key) that both `proposal`'s patches and the patches
+    /// `since` touch: the test [`Store::approve`] refuses on and
+    /// [`Store::approved_since`] names.
+    fn touched_since(
+        &self,
+        proposal: &Proposal,
+        since: &[Hash],
+    ) -> Result<HashSet<(Hash, ChangePosition)>> {
+        let ours = self.files_touched(&proposal.patches)?;
+        Ok(self
+            .files_touched(since)?
+            .intersection(&ours)
+            .copied()
+            .collect())
     }
 
     /// The files in the shared tree of paths that are alive on any of
