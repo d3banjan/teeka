@@ -94,6 +94,27 @@ pub struct Listed {
     pub lines: Option<RangeInclusive<usize>>,
 }
 
+/// The arguments of [`add`] that need no workspace: a comment and an
+/// author. Checked first, so a bad call is a usage error wherever it runs.
+pub fn check_add(comment: &str, by: &str) -> Result<(), Error> {
+    if comment.trim().is_empty() {
+        return Err(Error::usage("a flag needs a comment (-m)"));
+    }
+    author(by)
+}
+
+/// The arguments of [`dismiss`] that need no workspace.
+pub fn check_dismiss(id: &str, by: &str, reason: &str) -> Result<(), Error> {
+    if reason.trim().is_empty() {
+        return Err(Error::usage("a dismissal needs a reason (-m)"));
+    }
+    author(by)?;
+    if !is_id(id) {
+        return Err(Error::usage(format!("not a flag id: {id}")));
+    }
+    Ok(())
+}
+
 /// Flags `lines` (from 1, inclusive) of the approved note `path`.
 pub fn add(
     workspace: &Path,
@@ -104,10 +125,7 @@ pub fn add(
     by: &str,
     blocker: bool,
 ) -> Result<Flag, Error> {
-    if comment.trim().is_empty() {
-        return Err(Error::usage("a flag needs a comment (-m)"));
-    }
-    author(by)?;
+    check_add(comment, by)?;
     let path = teeka_store::canonical(path);
     teeka_store::check_path(&path)?;
     let store = Store::open(workspace)?;
@@ -163,13 +181,7 @@ pub fn add(
 
 /// Dismisses the flag `id`, with a reason.
 pub fn dismiss(workspace: &Path, id: &str, by: &str, reason: &str) -> Result<(), Error> {
-    if reason.trim().is_empty() {
-        return Err(Error::usage("a dismissal needs a reason (-m)"));
-    }
-    author(by)?;
-    if !is_id(id) {
-        return Err(Error::usage(format!("not a flag id: {id}")));
-    }
+    check_dismiss(id, by, reason)?;
     let store = Store::open(workspace)?;
     let files = store.files();
     let rel = format!("{FLAGS}/{id}.json");

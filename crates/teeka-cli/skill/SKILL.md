@@ -12,8 +12,12 @@ changed or went away. Use the notes to find why something was decided,
 what it rests on, and where the plan changed course.
 
 Run every teeka command from the workspace root, the folder that holds
-`.teeka/`. The first teeka command run in a folder makes it a
-workspace, so check that `.teeka/` exists before you run one.
+`.teeka/`. From a folder inside it, teeka refuses (exit 4) and its
+`next:` line is the `cd` to run. Outside any workspace, commands that
+read one exit 3 (`settings show`, `get` and `history` show defaults
+instead); `import plan`, `propose`, `edit -m` and `settings set` would
+make the folder a new workspace, so check that `.teeka/` exists before
+you run one.
 
 ## Reading
 

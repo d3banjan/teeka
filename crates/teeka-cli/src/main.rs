@@ -36,6 +36,7 @@ use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use teeka_cli::error::Error;
+use teeka_cli::workspace::Start;
 use teeka_core::anchor::{
     Alignments, Options, Snapshot, Status, TextAnchor, TextPositionSelector, TextQuoteSelector,
     Via, reanchor, reanchor_history,
@@ -184,6 +185,7 @@ fn import(args: &[&str]) -> Result<(), Error> {
     let workspace = Path::new(".");
     match args {
         ["plan", source, "--into", into] => {
+            here(Start::Allowed)?;
             let plan = import::plan(workspace, Path::new(source), Path::new(into))?;
             let count = |a| plan.rows.iter().filter(|r| r.action == a).count();
             let commit = plan.source.commit.as_deref().unwrap_or("-");
@@ -207,6 +209,7 @@ fn import(args: &[&str]) -> Result<(), Error> {
                 .and_then(|n| n.parse().ok())
                 .map(import::ImportId)
                 .ok_or_else(|| Error::usage(format!("not an import id: {id}")))?;
+            here(Start::Refused)?;
             let plan = import::read_plan(workspace, id)?;
             let done = import::apply(workspace, &plan)?;
             println!(
@@ -231,6 +234,15 @@ fn import(args: &[&str]) -> Result<(), Error> {
 /// `teeka propose -m INTENT DIR`, in the current directory as the
 /// workspace. `-m` may come before or after DIR.
 fn propose(intent: &str, from: &str) -> Result<(), Error> {
+    // A folder that is not there would leave a new, empty workspace
+    // behind its error.
+    if !Path::new(from).exists() {
+        return Err(Error::not_found(format!(
+            "{}: no such folder",
+            one_line(from)
+        )));
+    }
+    here(Start::Allowed)?;
     let done = teeka_cli::propose::propose(Path::new("."), intent, Path::new(from))?;
     println!(
         "opened {} \"{}\": {} new, {} changed",
@@ -250,6 +262,10 @@ fn propose(intent: &str, from: &str) -> Result<(), Error> {
 /// save, on a new proposal with `intent` or on open proposal `to`.
 fn edit(target: teeka_cli::edit::Target, path: &str) -> Result<(), Error> {
     use teeka_cli::edit::{Outcome, Target};
+    here(match target {
+        Target::New(_) => Start::Allowed,
+        Target::Open(_) => Start::Refused,
+    })?;
     let done = teeka_cli::edit::edit(Path::new("."), target, path, teeka_cli::edit::system_editor)?;
     let (what, p) = match (done.outcome, done.proposal) {
         (Outcome::Unchanged, _) => {
@@ -275,6 +291,7 @@ fn edit(target: teeka_cli::edit::Target, path: &str) -> Result<(), Error> {
 fn show(p: &str, only: Option<&str>, json: bool) -> Result<(), Error> {
     use teeka_cli::show::Kind;
     let p = proposal_id(p)?;
+    here(Start::Refused)?;
     let shown = teeka_cli::show::show(Path::new("."), p, only)?;
     if json {
         let files: Vec<_> = shown
@@ -325,6 +342,9 @@ fn show(p: &str, only: Option<&str>, json: bool) -> Result<(), Error> {
 /// JSON document; exits 1 if any citation is broken (a warning alone
 /// does not fail), and as any error does if it could not run.
 fn check(json: bool) -> ExitCode {
+    if let Err(e) = here(Start::Refused) {
+        return fail(&e, json);
+    }
     match teeka_cli::check::check(Path::new(".")) {
         Err(e) => fail(&e.into(), json),
         Ok(report) if json => {
@@ -461,6 +481,8 @@ fn flag(args: &[&str]) -> Result<(), Error> {
         })
         .ok_or_else(|| Error::usage(format!("not a span (PATH#L12 or PATH#L12-L14): {word}")))?;
     let by = f.by.unwrap_or_default();
+    teeka_cli::flag::check_add(message, &by)?;
+    here(Start::Refused)?;
     let added = teeka_cli::flag::add(
         Path::new("."),
         path,
@@ -485,13 +507,17 @@ fn dismiss_flag(args: &[&str]) -> Result<(), Error> {
             "a dismissal needs a reason: -m REASON\n{USAGE}"
         )));
     };
-    teeka_cli::flag::dismiss(Path::new("."), id, &f.by.unwrap_or_default(), reason)
+    let by = f.by.unwrap_or_default();
+    teeka_cli::flag::check_dismiss(id, &by, reason)?;
+    here(Start::Refused)?;
+    teeka_cli::flag::dismiss(Path::new("."), id, &by, reason)
 }
 
 /// `teeka flags [PATH]`: the open flags, by span; with `json`, every
 /// flag with where it stands.
 fn list_flags(path: Option<&str>, json: bool) -> Result<(), Error> {
     use teeka_cli::flag::State;
+    here(Start::Refused)?;
     let all = teeka_cli::flag::list(Path::new("."), path)?;
     unreadable_flags(&all.unreadable);
     let listed = &all.listed;
@@ -585,6 +611,12 @@ fn broken(report: &teeka_cli::check::Report) -> ExitCode {
     }
 }
 
+/// Check that the current folder can be the workspace: see
+/// [`teeka_cli::workspace::locate`].
+fn here(start: Start) -> Result<(), Error> {
+    teeka_cli::workspace::locate(Path::new("."), start)
+}
+
 /// `p<n>` as a proposal id.
 fn proposal_id(p: &str) -> Result<teeka_store::ProposalId, Error> {
     p.strip_prefix('p')
@@ -596,6 +628,7 @@ fn proposal_id(p: &str) -> Result<teeka_store::ProposalId, Error> {
 /// `teeka approve P`, in the current directory as the workspace.
 fn approve(p: &str) -> Result<(), Error> {
     let id = proposal_id(p)?;
+    here(Start::Refused)?;
     let written = teeka_cli::workspace::approve(Path::new("."), id)?;
     println!("approved {id}; wrote {} files, read-only", written.len());
     Ok(())
@@ -604,6 +637,7 @@ fn approve(p: &str) -> Result<(), Error> {
 /// `teeka deny P`: close a proposal without approving it.
 fn deny(p: &str) -> Result<(), Error> {
     let id = proposal_id(p)?;
+    here(Start::Refused)?;
     teeka_cli::workspace::deny(Path::new("."), id)?;
     println!("denied {id}");
     Ok(())
@@ -611,6 +645,7 @@ fn deny(p: &str) -> Result<(), Error> {
 
 /// `teeka write`: write approved files not on disk yet.
 fn write() -> Result<(), Error> {
+    here(Start::Refused)?;
     let written = teeka_cli::workspace::write(Path::new("."))?;
     println!("wrote {} files, read-only", written.len());
     Ok(())
@@ -620,6 +655,7 @@ fn write() -> Result<(), Error> {
 /// `json`, as one JSON document.
 fn status(json: bool) -> Result<(), Error> {
     use teeka_cli::workspace::FileState;
+    here(Start::Refused)?;
     let s = teeka_cli::workspace::status(Path::new("."))?;
     if json {
         let proposals: Vec<_> = s
@@ -722,6 +758,37 @@ fn settings(args: &[&str]) -> Result<(), Error> {
     use teeka_cli::settings::{read, record};
     use teeka_settings::{Change, KEYS, Layer, Source, resolve};
     let workspace = Path::new(".");
+    // Every check that needs no workspace comes first, so a bad call is
+    // a usage error wherever it runs.
+    let known = |name: &str| {
+        teeka_settings::key(name)
+            .map(|_| ())
+            .ok_or_else(|| Error::usage(format!("unknown setting {name}")))
+    };
+    match args {
+        ["show"] => {}
+        ["show", name] | ["get", name] | ["history", name] => known(name)?,
+        ["set", rest @ ..] => {
+            let ([name, value], why) = with_reason(rest)?;
+            known(name)?;
+            why.ok_or_else(|| Error::usage(format!("{name}: a change needs a reason (-m WHY)")))?;
+            let value: f64 = value
+                .parse()
+                .map_err(|_| Error::usage(format!("{name}: not a number: {value}")))?;
+            if let Some(k) = teeka_settings::key(name) {
+                k.check(value).map_err(Error::usage)?;
+            }
+        }
+        ["unset", rest @ ..] => {
+            let ([name], why) = with_reason(rest)?;
+            known(name)?;
+            why.ok_or_else(|| Error::usage(format!("{name}: a change needs a reason (-m WHY)")))?;
+        }
+        _ => return Err(Error::usage(USAGE)),
+    }
+    // Settings may start a workspace, and show defaults outside one, but
+    // never a second workspace inside another.
+    here(Start::Allowed)?;
     // Lines a newer teeka wrote, or for a key since removed, are kept in
     // the file but not used; say so once per run.
     for note in read(workspace)?.skipped() {
@@ -737,7 +804,7 @@ fn settings(args: &[&str]) -> Result<(), Error> {
     };
     let fmt = |v: Option<f64>| v.map_or("-".to_string(), |v| v.to_string());
     match args {
-        ["show", rest @ ..] if rest.len() <= 1 => {
+        ["show", rest @ ..] => {
             let log = read(workspace)?;
             let names: Vec<&str> = match rest {
                 [name] => vec![name],
