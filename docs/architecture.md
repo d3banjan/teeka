@@ -35,6 +35,10 @@ Three library crates and the `teeka` CLI.
 
 `crates/teeka-store` (GPL-3.0-or-later, links pijul-core):
 
+- `.teeka/format` records the store's layout as a number (`FORMAT`).
+  Opening a store of an older format upgrades it first; a newer one is
+  refused untouched, naming the teeka version that refused it. A store
+  without the file predates the number (format 0, same layout as 1).
 - One pijul store per workspace under `.teeka/`. `track` records a
   document's first version and `record_external` a later one; both record
   from text in memory, so the store never writes the user's files.

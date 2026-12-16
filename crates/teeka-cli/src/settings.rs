@@ -11,14 +11,18 @@ use teeka_store::handle::Root;
 
 /// The workspace's settings log; empty when there is none yet. Reading
 /// creates nothing.
-pub fn read(workspace: &Path) -> Result<Log, String> {
+pub fn read(workspace: &Path) -> Result<Log, Error> {
     let text = match Root::open(workspace) {
-        Ok(root) => root.read_to_string(LOG_PATH),
+        Ok(root) => {
+            // A newer teeka's settings may mean something else.
+            teeka_store::upgrade_format(&root, false)?;
+            root.read_to_string(LOG_PATH)
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
     .map_err(|e| format!("{}: {e}", workspace.join(LOG_PATH).display()))?;
-    Log::parse(text.as_deref().unwrap_or(""))
+    Ok(Log::parse(text.as_deref().unwrap_or(""))?)
 }
 
 /// Held while a change is read, checked and written, so two teeka runs
@@ -77,6 +81,7 @@ pub fn record(workspace: &Path, change: Change) -> Result<(), Error> {
         .record(change.clone(), "")
         .map_err(Error::usage)?;
     let root = Root::create(workspace).map_err(|e| format!("{}: {e}", workspace.display()))?;
+    teeka_store::upgrade_format(&root, true)?;
     let _lock = Lock::take(&root, workspace)?;
     let mut text = root
         .read_to_string(LOG_PATH)

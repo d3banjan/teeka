@@ -883,7 +883,7 @@ fn a_broken_plan_is_skipped_unless_an_import_rests_on_it() {
     assert_eq!(problems(ws.path()), []);
     std::fs::write(plans.join("i1.tsv"), "garbage\n").unwrap();
     let err = check::check(ws.path()).unwrap_err();
-    assert!(err.contains("i1.tsv"), "{err}");
+    assert!(err.message.contains("i1.tsv"), "{err}");
 }
 
 #[test]
@@ -928,7 +928,7 @@ fn an_import_whose_plan_is_gone_stops_the_check() {
     let (ws, _src, _) = imported(&[("docs/plan.md", "Uses `src/geometry.py:2`.\n")]);
     std::fs::remove_file(ws.path().join(".teeka/imports/i1.tsv")).unwrap();
     let err = check::check(ws.path()).unwrap_err();
-    assert!(err.contains("i1"), "{err}");
+    assert!(err.message.contains("i1"), "{err}");
 }
 
 #[test]
@@ -975,7 +975,7 @@ fn a_plan_never_applied_does_not_hide_an_import_record() {
     import::plan(ws.path(), src.path(), Path::new("research")).unwrap();
     std::fs::remove_file(ws.path().join(".teeka/imports/i1.tsv")).unwrap();
     let err = check::check(ws.path()).unwrap_err();
-    assert!(err.contains("i1"), "{err}");
+    assert!(err.message.contains("i1"), "{err}");
 }
 
 /// Commits each text in turn as `src/geometry.py`, then the findings for

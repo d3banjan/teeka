@@ -339,3 +339,155 @@ fn help_and_version_succeed_on_stdout() {
     // Neither makes a workspace.
     assert!(!ws.path().join(".teeka").exists());
 }
+
+#[test]
+fn a_workspace_from_a_newer_teeka_is_refused_untouched() {
+    let ws = tempfile::tempdir().unwrap();
+    approved(ws.path(), &[("a.md", "one\n")]);
+    let src = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(src.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        )
+    };
+    git(&["init", "-q"]);
+    write(src.path(), "n.md", "note\n");
+    git(&["add", "-A"]);
+    git(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-q",
+        "-m",
+        "one",
+    ]);
+    let src = src.path().to_str().unwrap();
+    // A plan made before the store turned out newer, to apply after.
+    assert!(
+        teeka(ws.path(), &["import", "plan", src, "--into", "r"])
+            .status
+            .success()
+    );
+    let teeka_dir = ws.path().join(".teeka");
+    let format = teeka_dir.join("format");
+    std::fs::write(&format, "999\n").unwrap();
+    let listing = || {
+        let mut names: Vec<_> = walk(&teeka_dir);
+        names.sort();
+        names
+    };
+    let before = listing();
+    for args in [
+        &["status"][..],
+        &["check"],
+        &["settings", "show"],
+        &[
+            "settings",
+            "set",
+            "dedupe.similarity_cutoff",
+            "0.5",
+            "-m",
+            "w",
+        ],
+        &["import", "plan", src, "--into", "s"],
+        &["import", "apply", "i1"],
+        &["flags"],
+        &["flag", "a.md#L1", "-m", "odd", "--by", "t"],
+    ] {
+        let out = teeka(ws.path(), args);
+        assert_eq!(out.status.code(), Some(4), "{args:?}: {}", stderr(&out));
+        assert!(
+            stderr(&out).contains("format 999, made by a newer teeka"),
+            "{args:?}: {}",
+            stderr(&out)
+        );
+        assert_eq!(listing(), before, "{args:?} changed .teeka/");
+    }
+    assert_eq!(std::fs::read_to_string(&format).unwrap(), "999\n");
+}
+
+/// Every file under `dir`, relative to it, with its bytes.
+fn walk(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).unwrap() {
+        let path = e.unwrap().path();
+        if path.is_dir() {
+            out.extend(walk(&path).into_iter().map(|(rel, b)| {
+                let name = path.file_name().unwrap().to_string_lossy();
+                (format!("{name}/{rel}"), b)
+            }));
+        } else {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            out.push((name, std::fs::read(&path).unwrap()));
+        }
+    }
+    out
+}
+
+#[test]
+fn an_unreadable_format_fails_and_says_not_to_delete_it() {
+    let ws = tempfile::tempdir().unwrap();
+    approved(ws.path(), &[("a.md", "one\n")]);
+    std::fs::write(ws.path().join(".teeka/format"), "").unwrap();
+    let out = teeka(ws.path(), &["status"]);
+    assert_eq!(out.status.code(), Some(5), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("do not delete it"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn the_first_command_that_writes_a_store_records_its_format() {
+    let src = tempfile::tempdir().unwrap();
+    let run_git = |args: &[&str]| {
+        Command::new("git")
+            .args(args)
+            .current_dir(src.path())
+            .output()
+            .unwrap()
+    };
+    run_git(&["init", "-q"]);
+    write(src.path(), "n.md", "note\n");
+    run_git(&["add", "-A"]);
+    run_git(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-q",
+        "-m",
+        "one",
+    ]);
+    let src = src.path().to_str().unwrap();
+    for args in [
+        &[
+            "settings",
+            "set",
+            "dedupe.similarity_cutoff",
+            "0.5",
+            "-m",
+            "w",
+        ][..],
+        &["import", "plan", src, "--into", "r"],
+    ] {
+        let ws = tempfile::tempdir().unwrap();
+        let out = teeka(ws.path(), args);
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {}", stderr(&out));
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join(".teeka/format")).unwrap(),
+            "1\n",
+            "{args:?}"
+        );
+    }
+}

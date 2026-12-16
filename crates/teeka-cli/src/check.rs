@@ -10,6 +10,7 @@
 //! in prose is read too (a bare name that no file has, or had, is not
 //! reported); a hash is a commit only in a commit link.
 
+use crate::error::Error;
 use crate::import::{self, Action};
 use pulldown_cmark::{
     CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd, TextMergeWithOffset,
@@ -751,8 +752,9 @@ fn recorded(source_note: &str) -> Option<(String, Option<String>)> {
 const NOTE_EXTENSIONS: [&str; 3] = [".md", ".markdown", ".mdx"];
 
 /// `teeka check`: every citation in every approved Markdown note.
-pub fn check(workspace: &Path) -> Result<Report, String> {
-    let store = Store::open(workspace).map_err(|e| e.to_string())?;
+pub fn check(workspace: &Path) -> Result<Report, Error> {
+    // Typed, so a store from a newer teeka is refused (4), not failed.
+    let store = Store::open(workspace)?;
     let tracked = store.tracked().map_err(|e| e.to_string())?;
     let ws = Files::new(tracked.iter().cloned());
     let render = |path: &str| -> Result<String, String> {
@@ -795,7 +797,7 @@ pub fn check(workspace: &Path) -> Result<Report, String> {
             .iter()
             .find(|(id, _)| applied.as_ref().is_none_or(|a| a == id))
         {
-            return Err(format!("{note} rests on a plan that cannot be read: {e}"));
+            return Err(format!("{note} rests on a plan that cannot be read: {e}").into());
         }
         let into = note
             .strip_suffix("SOURCE.md")
@@ -807,9 +809,7 @@ pub fn check(workspace: &Path) -> Result<Report, String> {
                 && applied.as_ref().is_none_or(|id| p.id.to_string() == *id)
         }) else {
             let which = applied.map_or_else(|| "its plan".to_string(), |id| format!("plan {id}"));
-            return Err(format!(
-                "{note} names {which}, which is not in .teeka/imports"
-            ));
+            return Err(format!("{note} names {which}, which is not in .teeka/imports").into());
         };
         copied.extend(
             plan.rows
