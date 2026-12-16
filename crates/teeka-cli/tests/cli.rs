@@ -132,3 +132,59 @@ fn bad_usage_exits_2() {
     let s = Command::new(env!("CARGO_BIN_EXE_teeka")).status().unwrap();
     assert_eq!(s.code(), Some(2));
 }
+
+#[test]
+fn a_bad_reanchor_case_says_what_is_wrong_and_what_a_case_holds() {
+    for (input, what) in [
+        (
+            "{\"quote\":\"x\"}\n",
+            "missing field `src_start`; a case holds quote, src_start, src_end, and text \
+             or history (prefix, suffix and copies optional)",
+        ),
+        ("nope\n", "not valid JSON"),
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_teeka"))
+            .arg("reanchor")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            format!("teeka: line 1: {what}\n")
+        );
+    }
+}
+
+#[test]
+fn one_file_is_counted_as_one_file() {
+    let ws = tempfile::tempdir().unwrap();
+    let from = tempfile::tempdir().unwrap();
+    std::fs::write(from.path().join("a.md"), "one\n").unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_teeka"))
+            .args(args)
+            .current_dir(ws.path())
+            .output()
+            .unwrap()
+    };
+    assert!(
+        run(&["propose", "-m", "A", from.path().to_str().unwrap()])
+            .status
+            .success()
+    );
+    let out = run(&["approve", "p1"]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "approved p1; wrote 1 file, read-only\n"
+    );
+}
