@@ -17,14 +17,47 @@ fn common_prefix(a: &[char], b: &[char]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
-/// Every start index where `pat` occurs in `text`.
-fn occurrences(text: &[char], pat: &[char]) -> Vec<usize> {
-    if pat.is_empty() || pat.len() > text.len() {
-        return Vec::new();
+/// Every start index where `pat` occurs in `text`, overlaps included.
+/// Knuth-Morris-Pratt: linear in both lengths, also on repetitive text.
+pub(crate) fn occurrences(text: &[char], pat: &[char]) -> Vec<usize> {
+    find_all(text, pat, usize::MAX)
+}
+
+/// The first `limit` start indexes of `pat` in `text`.
+pub(crate) fn find_all(text: &[char], pat: &[char], limit: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    if pat.is_empty() || pat.len() > text.len() || limit == 0 {
+        return out;
     }
-    (0..=text.len() - pat.len())
-        .filter(|&i| text[i] == pat[0] && text[i..i + pat.len()] == *pat)
-        .collect()
+    // fail[i]: length of the longest proper border of pat[..=i].
+    let mut fail = vec![0; pat.len()];
+    let mut k = 0;
+    for i in 1..pat.len() {
+        while k > 0 && pat[i] != pat[k] {
+            k = fail[k - 1];
+        }
+        if pat[i] == pat[k] {
+            k += 1;
+        }
+        fail[i] = k;
+    }
+    let mut k = 0;
+    for (i, c) in text.iter().enumerate() {
+        while k > 0 && *c != pat[k] {
+            k = fail[k - 1];
+        }
+        if *c == pat[k] {
+            k += 1;
+        }
+        if k == pat.len() {
+            out.push(i + 1 - k);
+            if out.len() == limit {
+                break;
+            }
+            k = fail[k - 1];
+        }
+    }
+    out
 }
 
 /// Separate (non-overlapping) copies of `pat` in `text`, counted left to
