@@ -62,6 +62,21 @@ impl Problem {
         }
     }
 
+    /// Its name in `teeka check --json`: stable, for programs.
+    pub fn key(self) -> &'static str {
+        match self {
+            Problem::Missing => "missing",
+            Problem::Absolute => "absolute",
+            Problem::Outside => "outside",
+            Problem::LineOutOfRange => "line_out_of_range",
+            Problem::UnknownCommit => "unknown_commit",
+            Problem::Changed => "changed",
+            Problem::Untracked => "untracked",
+            Problem::AddedLater => "added_later",
+            Problem::DriftedQuote => "drifted_quote",
+        }
+    }
+
     /// Whether the reference is broken, as opposed to a warning. Unknown
     /// commits warn because a commit can be in the remote and not in this
     /// clone; drifted quotes warn too.

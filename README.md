@@ -280,7 +280,8 @@ The status is `unchanged`, `moved`, `changed` or `orphaned`. Protocol:
 
 Every command exits with one of these, so a script or a coding agent can
 act on the code alone. They are part of the interface and never change
-meaning.
+meaning. (Like other Unix tools, teeka stops quietly, ended by SIGPIPE,
+when the program reading its output closes the pipe.)
 
 | Code | Meaning | What to do |
 | --- | --- | --- |
@@ -290,6 +291,38 @@ meaning.
 | 3 | not found: a proposal, import plan, file or folder | look it up (`teeka status` lists open proposals) |
 | 4 | refused: the workspace, or what you gave teeka, blocks it; the message says if part of it already happened | run the command on the `next:` line, or fix what the message names |
 | 5 | failed: I/O, or a store teeka cannot read | stop and report |
+
+### `--json`
+
+`teeka check`, `teeka show` and `teeka status` take `--json` for a
+program that wants structure rather than lines: one JSON document on
+stdout. The exit codes stay as above.
+
+```text
+$ teeka status --json
+{"files":[{"path":"notes/a.md","state":"unwritten"}],"proposals":[{"id":"p3","intent":"cite the 2024 survey"}]}
+$ teeka check --json
+{"findings":[{"breaks":true,"detail":"","line":2,"note":"plan.md","problem":"missing","reference":"gone.md"}],"unchecked":[]}
+$ teeka show p3 --json
+{"approved_since":[],"files":[{"diff":"--- a/a.md\n...","kind":"changed","path":"a.md"}],"intent":"...","proposal":"p3"}
+```
+
+A file's `state` is `unwritten`, `changed_outside` or `missing`; a
+file's `kind` is `added` or `changed`; a finding's `problem` is
+`missing`, `absolute`, `outside`, `line_out_of_range`, `unknown_commit`,
+`changed`, `untracked`, `added_later` or `drifted_quote`, and `breaks`
+says whether it fails the check. With `--json`, an error is one JSON
+object on stderr:
+
+```text
+$ teeka show p9 --json
+{"error":{"class":"not_found","message":"no open proposal p9","next":"teeka status"}}
+```
+
+`class` is `usage`, `not_found`, `refused` or `failed` (exit 2 to 5);
+`next` is there only when there is a command to run next.
+
+### Errors as text
 
 An error is one `teeka: ...` message on stderr, then, when there is a
 command to run next, a `next: ...` line:
