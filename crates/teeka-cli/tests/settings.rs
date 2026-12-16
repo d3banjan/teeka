@@ -234,7 +234,7 @@ fn lines_a_newer_teeka_wrote_are_named_kept_and_do_not_block_changes() {
 fn tune_is_not_implemented_yet() {
     let ws = tempfile::tempdir().unwrap();
     let o = teeka(ws.path(), &["tune"]);
-    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(o.status.code(), Some(5));
     assert!(String::from_utf8_lossy(&o.stderr).contains("not implemented"));
 }
 

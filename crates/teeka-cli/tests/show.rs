@@ -126,7 +126,7 @@ fn every_file_is_shown_in_path_order_or_just_the_one_asked_for() {
     assert_eq!(one.files.len(), 1);
     assert_eq!(one.files[0].path, "b.md");
     let err = show(ws.path(), p, Some("d.md")).unwrap_err();
-    assert!(err.contains("p2 does not change d.md"), "{err}");
+    assert!(err.message.contains("p2 does not change d.md"), "{err}");
 }
 
 #[test]
@@ -163,7 +163,7 @@ fn a_proposal_that_is_not_open_is_refused() {
     let ws = tempfile::tempdir().unwrap();
     approved(ws.path(), &[("a.md", "one\n")]);
     let err = show(ws.path(), ProposalId(1), None).unwrap_err();
-    assert!(err.contains("p1"), "{err}");
+    assert!(err.message.contains("p1"), "{err}");
 }
 
 fn teeka(ws: &Path, args: &[&str]) -> std::process::Output {

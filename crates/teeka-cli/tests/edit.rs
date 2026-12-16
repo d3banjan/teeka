@@ -127,8 +127,8 @@ fn an_editor_that_fails_stages_nothing() {
         Err("the editor exited with status 1".to_string())
     })
     .unwrap_err();
-    assert!(err.contains("exited with status 1"), "{err}");
-    assert!(err.contains("nothing staged"), "{err}");
+    assert!(err.message.contains("exited with status 1"), "{err}");
+    assert!(err.message.contains("nothing staged"), "{err}");
     assert!(workspace::status(ws.path()).unwrap().proposals.is_empty());
     assert!(pending_is_empty(ws.path()));
 }
@@ -141,8 +141,8 @@ fn an_editor_that_fails_after_saving_keeps_the_save() {
         Err("the editor exited with status 1".to_string())
     })
     .unwrap_err();
-    assert!(err.contains("nothing staged"), "{err}");
-    assert!(err.contains(".teeka/pending/new/a.md"), "{err}");
+    assert!(err.message.contains("nothing staged"), "{err}");
+    assert!(err.message.contains(".teeka/pending/new/a.md"), "{err}");
     assert!(workspace::status(ws.path()).unwrap().proposals.is_empty());
     assert_eq!(
         std::fs::read_to_string(ws.path().join(".teeka/pending/new/a.md")).unwrap(),
@@ -163,8 +163,8 @@ fn a_change_approved_while_the_editor_is_open_is_never_undone() {
         std::fs::write(file, "one\ntwo\nthree, mine\n").map_err(|e| e.to_string())
     })
     .unwrap_err();
-    assert!(err.contains("approved while you edited"), "{err}");
-    assert!(err.contains(".teeka/pending/new/a.md"), "{err}");
+    assert!(err.message.contains("approved while you edited"), "{err}");
+    assert!(err.message.contains(".teeka/pending/new/a.md"), "{err}");
     // No proposal is left open, and the approved change stands.
     assert!(workspace::status(ws.path()).unwrap().proposals.is_empty());
     assert_eq!(
@@ -193,7 +193,8 @@ fn a_file_approved_after_a_proposal_opened_is_named_as_such() {
     workspace::approve(ws.path(), q).unwrap();
     let err = refused_before_the_editor(ws.path(), Target::Open(p), "b.md");
     assert!(
-        err.contains(&format!("b.md was approved after {p} was opened")),
+        err.message
+            .contains(&format!("b.md was approved after {p} was opened")),
         "{err}"
     );
 }
@@ -256,7 +257,7 @@ fn a_new_file_left_empty_opens_no_proposal() {
 }
 
 /// Refusals that need no editing come before the editor opens.
-fn refused_before_the_editor(ws: &Path, target: Target, path: &str) -> String {
+fn refused_before_the_editor(ws: &Path, target: Target, path: &str) -> teeka_cli::error::Error {
     let opened = Cell::new(false);
     let err = edit(ws, target, path, |_: &Path| {
         opened.set(true);
@@ -274,7 +275,7 @@ fn refused_before_the_editor(ws: &Path, target: Target, path: &str) -> String {
 fn an_empty_intent_is_refused_before_the_editor_opens() {
     let ws = workspace_with(&[("a.md", "one\n")]);
     let err = refused_before_the_editor(ws.path(), Target::New("  "), "a.md");
-    assert!(err.contains("intent"), "{err}");
+    assert!(err.message.contains("intent"), "{err}");
 }
 
 #[test]
@@ -282,7 +283,7 @@ fn a_proposal_that_is_not_open_is_refused_before_the_editor_opens() {
     let ws = workspace_with(&[("a.md", "one\n")]);
     let err =
         refused_before_the_editor(ws.path(), Target::Open(teeka_store::ProposalId(9)), "a.md");
-    assert!(err.contains("p9"), "{err}");
+    assert!(err.message.contains("p9"), "{err}");
 }
 
 #[test]
@@ -297,7 +298,7 @@ fn paths_teeka_cannot_hold_are_refused_before_the_editor_opens() {
         ("notes/a.md/x.md", "is a file"),
     ] {
         let err = refused_before_the_editor(ws.path(), Target::New("why"), path);
-        assert!(err.contains(says), "{path}: {err}");
+        assert!(err.message.contains(says), "{path}: {err}");
     }
 }
 
@@ -344,7 +345,7 @@ fn a_new_file_another_proposal_adds_is_refused_before_the_editor_opens() {
     })
     .unwrap_err();
     assert!(!opened.get());
-    assert!(err.contains("b.md"), "{err}");
+    assert!(err.message.contains("b.md"), "{err}");
     assert_eq!(
         workspace::status(ws.path()).unwrap().proposals,
         [(first.proposal.unwrap(), "add b".to_string())]
@@ -357,7 +358,7 @@ fn a_copy_left_by_an_earlier_run_is_never_overwritten() {
     // An earlier edit whose staging failed kept its copy here.
     write(ws.path(), ".teeka/pending/new/a.md", "work in progress\n");
     let err = refused_before_the_editor(ws.path(), Target::New("why"), "a.md");
-    assert!(err.contains(".teeka/pending/new/a.md"), "{err}");
+    assert!(err.message.contains(".teeka/pending/new/a.md"), "{err}");
     assert_eq!(
         std::fs::read_to_string(ws.path().join(".teeka/pending/new/a.md")).unwrap(),
         "work in progress\n"
@@ -379,7 +380,7 @@ fn a_save_that_cannot_be_staged_is_kept_and_named() {
     })
     .unwrap_err();
     let kept = format!(".teeka/pending/{p}/a.md");
-    assert!(err.contains(&kept), "{err}");
+    assert!(err.message.contains(&kept), "{err}");
     assert_eq!(
         std::fs::read_to_string(ws.path().join(&kept)).unwrap(),
         "three\n"
@@ -397,7 +398,7 @@ fn a_new_proposal_whose_save_cannot_be_staged_is_closed_again() {
         std::fs::write(file, "mine\n").map_err(|e| e.to_string())
     })
     .unwrap_err();
-    assert!(err.contains(".teeka/pending/new/b.md"), "{err}");
+    assert!(err.message.contains(".teeka/pending/new/b.md"), "{err}");
     let open: Vec<String> = workspace::status(ws.path())
         .unwrap()
         .proposals
@@ -414,8 +415,8 @@ fn a_save_that_is_not_utf8_is_kept_and_named() {
         std::fs::write(file, b"\xff\xfe").map_err(|e| e.to_string())
     })
     .unwrap_err();
-    assert!(err.contains("UTF-8"), "{err}");
-    assert!(err.contains(".teeka/pending/new/a.md"), "{err}");
+    assert!(err.message.contains("UTF-8"), "{err}");
+    assert!(err.message.contains(".teeka/pending/new/a.md"), "{err}");
     assert!(workspace::status(ws.path()).unwrap().proposals.is_empty());
 }
 
@@ -426,7 +427,7 @@ fn a_copy_the_editor_deleted_stages_nothing() {
         std::fs::remove_file(file).map_err(|e| e.to_string())
     })
     .unwrap_err();
-    assert!(err.contains("nothing staged"), "{err}");
+    assert!(err.message.contains("nothing staged"), "{err}");
     assert!(workspace::status(ws.path()).unwrap().proposals.is_empty());
 }
 
@@ -501,7 +502,7 @@ fn the_cli_says_when_nothing_changed_and_fails_with_the_editor() {
         "a.md: no change; nothing proposed\n"
     );
     let out = teeka(ws.path(), "false", &["edit", "-m", "why", "a.md"]);
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(5));
     assert!(String::from_utf8_lossy(&out.stderr).contains("nothing staged"));
 }
 
@@ -532,9 +533,9 @@ fn a_proposal_may_add_beside_its_own_new_files_and_no_one_else_may() {
     assert_eq!(beside.outcome, Outcome::Added);
     // ... but not put a file where that folder is, or under a file, ...
     let err = refused_before_the_editor(ws.path(), Target::Open(p), "new");
-    assert!(err.contains("is a folder"), "{err}");
+    assert!(err.message.contains("is a folder"), "{err}");
     let err = refused_before_the_editor(ws.path(), Target::Open(p), "a.md/z.md");
-    assert!(err.contains("is a file"), "{err}");
+    assert!(err.message.contains("is a file"), "{err}");
     // ... and a new proposal may not add into a folder only p adds.
     let opened = Cell::new(false);
     let err = edit(ws.path(), Target::New("other"), "new/z.md", |_: &Path| {
@@ -543,7 +544,7 @@ fn a_proposal_may_add_beside_its_own_new_files_and_no_one_else_may() {
     })
     .unwrap_err();
     assert!(!opened.get());
-    assert!(err.contains("new"), "{err}");
+    assert!(err.message.contains("new"), "{err}");
 }
 
 #[cfg(unix)]
@@ -574,7 +575,7 @@ fn ctrl_c_while_the_editor_runs_goes_to_the_editor_not_to_teeka() {
 fn the_cli_names_a_mistyped_proposal() {
     let ws = workspace_with(&[("a.md", "one\n")]);
     let out = teeka(ws.path(), "true", &["edit", "P6", "a.md"]);
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(2));
     assert_eq!(
         String::from_utf8_lossy(&out.stderr),
         "teeka: not a proposal id: P6\n"

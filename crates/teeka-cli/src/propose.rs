@@ -6,6 +6,7 @@
 //! to teeka: teeka never runs the tool, and a person approves or denies
 //! the proposal like any other.
 
+use crate::error::Error;
 use std::collections::HashSet;
 use std::path::Path;
 use teeka_store::handle::Root;
@@ -31,11 +32,19 @@ pub struct Proposed {
 /// which `teeka deny` closes. Refuses a folder that holds a symlink (it
 /// could point outside), a git folder, a file that is not UTF-8 text, a
 /// name teeka cannot store, and a folder with nothing new or changed.
-pub fn propose(workspace: &Path, intent: &str, from: &Path) -> Result<Proposed, String> {
+pub fn propose(workspace: &Path, intent: &str, from: &Path) -> Result<Proposed, Error> {
     if intent.trim().is_empty() {
-        return Err("an intent is required: say why with -m".into());
+        return Err(Error::usage("an intent is required: say why with -m"));
     }
-    let root = Root::open(from).map_err(|e| format!("{}: {e}", from.display()))?;
+    let root = Root::open(from).map_err(|e| {
+        let message = format!("{}: {e}", from.display());
+        match e.kind() {
+            std::io::ErrorKind::NotFound => Error::not_found(message),
+            // A file where a folder is asked for: the call is wrong.
+            std::io::ErrorKind::NotADirectory => Error::usage(message),
+            _ => Error::from(message),
+        }
+    })?;
     let mut paths = Vec::new();
     let mut refused = Vec::new();
     walk(&root, "", &mut paths, &mut refused)?;
@@ -61,16 +70,24 @@ pub fn propose(workspace: &Path, intent: &str, from: &Path) -> Result<Proposed, 
                 Err(_) => refused.push(format!("{rel}: not UTF-8 text")),
             },
             Ok(None) => refused.push(format!("{rel}: gone while reading")),
-            Err(e) => refused.push(format!("{rel}: {e}")),
+            // Swapped for a symlink or a folder since it was listed.
+            Err(e)
+                if teeka_store::handle::symlink_in(&e).is_some()
+                    || teeka_store::handle::not_a_file_in(&e).is_some() =>
+            {
+                refused.push(format!("{rel}: {e}"))
+            }
+            // A read that fails is not the folder's fault: exit 5.
+            Err(e) => return Err(Error::from(format!("{rel}: {e}"))),
         }
     }
     if !refused.is_empty() {
-        return Err(listed(&refused));
+        return Err(Error::refused(listed(&refused)));
     }
     files.sort();
 
-    let mut store = Store::open(workspace).map_err(|e| e.to_string())?;
-    let tracked = store.tracked().map_err(|e| e.to_string())?;
+    let mut store = Store::open(workspace)?;
+    let tracked = store.tracked()?;
     let is_tracked: HashSet<&str> = tracked.iter().map(String::as_str).collect();
     let mut added = Vec::new();
     let mut edits = Vec::new();
@@ -78,7 +95,7 @@ pub fn propose(workspace: &Path, intent: &str, from: &Path) -> Result<Proposed, 
         if is_tracked.contains(path.as_str()) {
             let now = store
                 .render(path, teeka_store::Channel::Main)
-                .map_err(|e| format!("{path}: {e}"))?
+                .map_err(|e| Error::from(e).at(path))?
                 .text();
             if &now != text {
                 edits.push((path.as_str(), text.as_str()));
@@ -90,32 +107,38 @@ pub fn propose(workspace: &Path, intent: &str, from: &Path) -> Result<Proposed, 
     // Files on `main` and on every open proposal: whichever is approved
     // first, the new ones must still fit on disk beside them.
     let mut existing = tracked.clone();
-    for q in store.proposals().map_err(|e| e.to_string())? {
-        existing.extend(store.changed_paths(q).map_err(|e| e.to_string())?);
+    for q in store.proposals()? {
+        existing.extend(store.changed_paths(q)?);
     }
     let new: Vec<(String, String)> = added
         .iter()
         .map(|(p, t)| (p.to_string(), t.to_string()))
         .collect();
-    crate::import::check_clashes(&new, &existing)?;
+    crate::import::check_clashes(&new, &existing).map_err(Error::refused)?;
     if added.is_empty() && edits.is_empty() {
-        return Err(format!(
+        return Err(Error::refused(format!(
             "nothing to propose: every file under {} is already as approved",
             from.display()
-        ));
+        )));
     }
     // The store's own refusals (a parent folder only another open
     // proposal adds, say) come before anything is opened.
     let names: Vec<&str> = added.iter().map(|(p, _)| *p).collect();
     store.check_new_files(&names).map_err(|e| {
-        format!("{e}; approve or deny the open proposals first (teeka status lists them)")
+        Error::refused(format!(
+            "{e}; approve or deny the open proposals first (teeka status lists them)"
+        ))
+        .next("teeka status")
     })?;
-    let p = store.open_proposal(intent).map_err(|e| e.to_string())?;
+    let p = store.open_proposal(intent)?;
     // One call, so a run cut short never leaves part of the folder staged.
     if let Err(e) = store.stage_files(p, &added, &edits) {
         return Err(match store.deny(p) {
-            Ok(()) => e.to_string(),
-            Err(d) => format!("{e}; and {p} could not be denied ({d}): run teeka deny {p}"),
+            Ok(()) => e.into(),
+            Err(d) => Error::from(format!(
+                "{e}; and {p} could not be denied ({d}): run teeka deny {p}"
+            ))
+            .next(format!("teeka deny {p}")),
         });
     }
     Ok(Proposed {
@@ -157,7 +180,7 @@ fn walk(
             continue;
         }
         match root.metadata(&path) {
-            Err(e) => refused.push(format!("{path}: {e}")),
+            Err(e) => return Err(format!("{path}: {e}")),
             Ok(Some(m)) if m.file_type().is_symlink() => {
                 refused.push(format!("{path}: a symlink, which could point outside"));
             }

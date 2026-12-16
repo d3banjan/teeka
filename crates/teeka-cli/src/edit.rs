@@ -4,6 +4,7 @@
 //! is staged on the proposal when the editor exits, the way `crontab -e`
 //! works. Approved files stay read-only: nothing here writes them.
 
+use crate::error::Error;
 use std::path::Path;
 use teeka_store::{Channel, ProposalId, Store};
 
@@ -51,47 +52,46 @@ pub fn edit(
     target: Target,
     path: &str,
     editor: impl FnOnce(&Path) -> Result<(), String>,
-) -> Result<Edited, String> {
+) -> Result<Edited, Error> {
     let mut rel = path;
     while let Some(rest) = rel.strip_prefix("./") {
         rel = rest;
     }
     let path = teeka_store::canonical(rel);
-    let mut store = Store::open(workspace).map_err(|e| e.to_string())?;
+    let mut store = Store::open(workspace)?;
     let at = match target {
         Target::New(intent) if intent.trim().is_empty() => {
-            return Err("an intent is required: say why with -m".into());
+            return Err(Error::usage("an intent is required: say why with -m"));
         }
         Target::New(_) => Channel::Main,
         Target::Open(p) => {
-            store.proposal(p).map_err(|e| e.to_string())?;
+            store.proposal(p)?;
             Channel::Proposal(p)
         }
     };
-    teeka_store::check_path(&path).map_err(|e| e.to_string())?;
+    teeka_store::check_path(&path)?;
     // The files the edit can change: those approved, and those the
     // proposal adds. Anything else is a file to add (a folder is refused
     // as one).
-    let mut known = store.tracked().map_err(|e| e.to_string())?;
+    let mut known = store.tracked()?;
     if let Target::Open(p) = target {
-        known.extend(store.changed_paths(p).map_err(|e| e.to_string())?);
+        known.extend(store.changed_paths(p)?);
     }
     // The text the edit starts from; `None` for a file to add.
     let before = if known.contains(&path) {
         let r = store.render(&path, at).map_err(|e| match (target, e) {
-            (Target::Open(p), teeka_store::Error::NotTracked(_)) => format!(
+            (Target::Open(p), teeka_store::Error::NotTracked(_)) => Error::refused(format!(
                 "{path} was approved after {p} was opened, so {p} does not have it; \
                  edit it on a new proposal (-m)"
-            ),
-            (_, e) => format!("{path}: {e}"),
+            )),
+            (_, e) => Error::from(e).at(&path),
         })?;
         Some(r.text())
     } else {
         match target {
             Target::New(_) => store.check_new_files(&[&path]),
             Target::Open(p) => store.check_new_files_on(p, &[&path]),
-        }
-        .map_err(|e| e.to_string())?;
+        }?;
         None
     };
     let start = before.as_deref().unwrap_or("");
@@ -111,12 +111,12 @@ pub fn edit(
     files
         .create_new(&copy, start.as_bytes(), false)
         .map_err(|e| match e.kind() {
-            std::io::ErrorKind::AlreadyExists => format!(
+            std::io::ErrorKind::AlreadyExists => Error::refused(format!(
                 "{copy} is in the way: another teeka edit of {path} is open, or \
                  an earlier one kept it there; if it holds text you need, copy \
                  it out, then remove it and run again"
-            ),
-            _ => format!("{copy}: {e}"),
+            )),
+            _ => Error::from(format!("{copy}: {e}")),
         })?;
     // Takes the copy away, and the folders between it and `.teeka/pending`
     // (which stays) that are left empty. Another edit may make one of
@@ -150,14 +150,15 @@ pub fn edit(
                 format!("{e}; nothing staged")
             }
             Err(read) => format!("{e}; {read}"),
-        });
+        }
+        .into());
     }
     let Some(saved) = read_back()? else {
         discard();
-        return Err(format!("{copy} is gone; nothing staged"));
+        return Err(format!("{copy} is gone; nothing staged").into());
     };
     let Ok(text) = String::from_utf8(saved) else {
-        return Err(format!("{copy} is not UTF-8 text; nothing staged, {kept}"));
+        return Err(format!("{copy} is not UTF-8 text; nothing staged, {kept}").into());
     };
     if text == start {
         discard();
@@ -183,7 +184,7 @@ pub fn edit(
         Target::Open(p) => store
             .stage_files(p, new, edits)
             .map(|_| p)
-            .map_err(|e| e.to_string()),
+            .map_err(Error::from),
     };
     match staged {
         Ok(p) => {
@@ -197,7 +198,11 @@ pub fn edit(
                 },
             })
         }
-        Err(e) => Err(format!("{path}: {e}; nothing staged, {kept}")),
+        // Its class stays: a proposal denied meanwhile is still not found.
+        Err(e) => Err(Error {
+            message: format!("{path}: {}; nothing staged, {kept}", e.message),
+            ..e
+        }),
     }
 }
 
@@ -213,24 +218,28 @@ fn stage_new_proposal(
     before: Option<&str>,
     new: &[(&str, &str)],
     edits: &[(&str, &str)],
-) -> Result<ProposalId, String> {
-    let p = store.open_proposal(intent).map_err(|e| e.to_string())?;
+) -> Result<ProposalId, Error> {
+    let p = store.open_proposal(intent)?;
     let result = match before {
         Some(before) => match store.render(path, Channel::Proposal(p)) {
             Ok(r) if r.text() == before => Ok(()),
-            Ok(_) => Err("a proposal changing it was approved while you edited; \
-                          staging your text would undo that change"
-                .to_string()),
-            Err(e) => Err(e.to_string()),
+            Ok(_) => Err(Error::refused(
+                "a proposal changing it was approved while you edited; \
+                 staging your text would undo that change",
+            )),
+            Err(e) => Err(e.into()),
         },
         None => Ok(()),
     }
-    .and_then(|()| store.stage_files(p, new, edits).map_err(|e| e.to_string()));
+    .and_then(|()| Ok(store.stage_files(p, new, edits).map(|_| ())?));
     match result {
-        Ok(_) => Ok(p),
+        Ok(()) => Ok(p),
         Err(e) => Err(match store.deny(p) {
             Ok(()) => e,
-            Err(d) => format!("{e}; and {p} could not be denied ({d}): run teeka deny {p}"),
+            Err(d) => Error::from(format!(
+                "{e}; and {p} could not be denied ({d}): run teeka deny {p}"
+            ))
+            .next(format!("teeka deny {p}")),
         }),
     }
 }

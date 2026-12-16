@@ -70,7 +70,7 @@ had, that name: a guess that names nothing is not reported.
 An import counts once its `SOURCE.md` is approved, with the plan and the
 commit `SOURCE.md` records (`` at commit `3f1c2ab`, plan `i3` ``). A plan
 made later and never applied changes nothing, even one that cannot be
-read; a plan that cannot be read stops the check (exit 2) only when a
+read; a plan that cannot be read stops the check (exit 5) only when a
 `SOURCE.md` names it, or names no plan; so does a plan that `SOURCE.md`
 rests on and is gone. A `SOURCE.md` that an approved import copied from
 its source is a note, not an import record. A note belongs to the
@@ -119,7 +119,8 @@ Unknown commits are warnings because a commit can be in the remote and not
 in this clone. Drifted quotes are warnings too.
 
 The exit code is 1 when any citation breaks, 0 when there are only warnings
-or nothing to report, and 2 when the check could not run. A source that
+or nothing to report, and that of the error's class when the check could not
+run (see [Exit codes](../README.md#exit-codes)). A source that
 cannot be read here (moved, or not a git repository) is named on stderr;
 citations into it that the workspace cannot answer are not checked.
 

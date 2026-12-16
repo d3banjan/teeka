@@ -220,8 +220,8 @@ came in by import are also checked against their source at the import
 commit. Missing files, line numbers past the end and links that leave the
 workspace break a citation; unknown commits, drifted quotes and source
 files changed since the import are warnings. It exits 1 if any citation
-breaks, 0 if there are only warnings, and 2 if it could not run. It never
-writes anything.
+breaks, 0 if there are only warnings, and with its error's code (below) if
+it could not run. It never writes anything.
 
 ```text
 $ teeka check
@@ -275,6 +275,32 @@ $ echo '{"quote":"two","prefix":"one ","suffix":" three","src_start":4,"src_end"
 
 The status is `unchanged`, `moved`, `changed` or `orphaned`. Protocol:
 [docs/reanchor.md](docs/reanchor.md).
+
+## Exit codes
+
+Every command exits with one of these, so a script or a coding agent can
+act on the code alone. They are part of the interface and never change
+meaning.
+
+| Code | Meaning | What to do |
+| --- | --- | --- |
+| 0 | done | carry on |
+| 1 | `teeka check` found a broken citation | read its findings |
+| 2 | bad arguments | fix the call |
+| 3 | not found: a proposal, import plan, file or folder | look it up (`teeka status` lists open proposals) |
+| 4 | refused: the workspace, or what you gave teeka, blocks it; the message says if part of it already happened | run the command on the `next:` line, or fix what the message names |
+| 5 | failed: I/O, or a store teeka cannot read | stop and report |
+
+An error is one `teeka: ...` message on stderr, then, when there is a
+command to run next, a `next: ...` line:
+
+```text
+$ teeka approve p9
+teeka: no open proposal p9
+next: teeka status
+$ echo $?
+3
+```
 
 ## Benchmarks
 

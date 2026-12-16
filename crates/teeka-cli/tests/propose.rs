@@ -91,10 +91,10 @@ fn nothing_to_propose_opens_nothing() {
     workspace::approve(ws.path(), p.proposal).unwrap();
 
     let err = propose::propose(ws.path(), "again", first.path()).unwrap_err();
-    assert!(err.contains("nothing to propose"), "{err}");
+    assert!(err.message.contains("nothing to propose"), "{err}");
     let empty = tempfile::tempdir().unwrap();
     let err = propose::propose(ws.path(), "empty", empty.path()).unwrap_err();
-    assert!(err.contains("nothing to propose"), "{err}");
+    assert!(err.message.contains("nothing to propose"), "{err}");
     assert!(
         Store::open(ws.path())
             .unwrap()
@@ -110,7 +110,7 @@ fn an_intent_is_required() {
     let from = tempfile::tempdir().unwrap();
     write(from.path(), "notes.md", "text\n");
     let err = propose::propose(ws.path(), "  ", from.path()).unwrap_err();
-    assert!(err.contains("intent"), "{err}");
+    assert!(err.message.contains("intent"), "{err}");
     assert!(
         Store::open(ws.path())
             .unwrap()
@@ -129,7 +129,10 @@ fn one_bad_file_proposes_none_of_them() {
     write(from.path(), "c.md", "fine\n");
 
     let err = propose::propose(ws.path(), "markers", from.path()).unwrap_err();
-    assert!(err.contains("b.bin") && err.contains("UTF-8"), "{err}");
+    assert!(
+        err.message.contains("b.bin") && err.message.contains("UTF-8"),
+        "{err}"
+    );
     assert!(
         Store::open(ws.path())
             .unwrap()
@@ -149,7 +152,7 @@ fn a_name_teeka_cannot_store_proposes_nothing() {
     write(from.path(), "con.md", "a Windows device name\n");
 
     let err = propose::propose(ws.path(), "markers", from.path()).unwrap_err();
-    assert!(err.contains("con.md"), "{err}");
+    assert!(err.message.contains("con.md"), "{err}");
     assert!(
         Store::open(ws.path())
             .unwrap()
@@ -170,7 +173,7 @@ fn a_symlink_under_the_folder_is_refused() {
     std::os::unix::fs::symlink(outside.path().join("secret.md"), from.path().join("b.md")).unwrap();
 
     let err = propose::propose(ws.path(), "markers", from.path()).unwrap_err();
-    assert!(err.contains("b.md"), "{err}");
+    assert!(err.message.contains("b.md"), "{err}");
     assert!(
         Store::open(ws.path())
             .unwrap()
@@ -249,7 +252,7 @@ fn names_that_differ_only_in_letter_case_propose_nothing() {
     let next = tempfile::tempdir().unwrap();
     write(next.path(), "notes.md", "one file on macOS and Windows\n");
     let err = propose::propose(ws.path(), "second", next.path()).unwrap_err();
-    assert!(err.contains("letter case"), "{err}");
+    assert!(err.message.contains("letter case"), "{err}");
     assert!(
         Store::open(ws.path())
             .unwrap()
@@ -267,7 +270,7 @@ fn a_file_another_open_proposal_adds_is_refused() {
     propose::propose(ws.path(), "first", from.path()).unwrap();
 
     let err = propose::propose(ws.path(), "again", from.path()).unwrap_err();
-    assert!(err.contains("markers/2026-12-16.jsonl"), "{err}");
+    assert!(err.message.contains("markers/2026-12-16.jsonl"), "{err}");
     assert_eq!(
         Store::open(ws.path()).unwrap().proposals().unwrap().len(),
         1
@@ -294,7 +297,7 @@ fn names_that_differ_only_in_unicode_form_propose_nothing() {
         return;
     }
     let err = propose::propose(ws.path(), "second", next.path()).unwrap_err();
-    assert!(err.contains("NFC"), "{err}");
+    assert!(err.message.contains("NFC"), "{err}");
     assert!(
         Store::open(ws.path())
             .unwrap()
@@ -319,7 +322,7 @@ fn a_name_that_is_not_utf8_is_refused_not_skipped() {
         return;
     }
     let err = propose::propose(ws.path(), "both", from.path()).unwrap_err();
-    assert!(err.contains("not UTF-8"), "{err}");
+    assert!(err.message.contains("not UTF-8"), "{err}");
     assert!(
         Store::open(ws.path())
             .unwrap()
@@ -340,7 +343,7 @@ fn a_folder_only_an_open_proposal_adds_is_refused_before_opening() {
     let next = tempfile::tempdir().unwrap();
     write(next.path(), "markers/2026-12-17.jsonl", "{}\n");
     let err = propose::propose(ws.path(), "17 Dec", next.path()).unwrap_err();
-    assert!(err.contains("open proposal"), "{err}");
+    assert!(err.message.contains("open proposal"), "{err}");
     let store = Store::open(ws.path()).unwrap();
     assert_eq!(store.proposals().unwrap().len(), 1);
     // Nothing was opened and denied: the next one is p2.
@@ -356,7 +359,7 @@ fn a_git_folder_is_refused() {
     write(from.path(), "notes.md", "text\n");
     write(from.path(), ".git/HEAD", "ref: refs/heads/main\n");
     let err = propose::propose(ws.path(), "output", from.path()).unwrap_err();
-    assert!(err.contains(".git: a git folder"), "{err}");
+    assert!(err.message.contains(".git: a git folder"), "{err}");
 }
 
 #[test]
@@ -367,6 +370,6 @@ fn a_long_list_of_refusals_is_cut_short() {
         std::fs::write(from.path().join(format!("bin{i}.dat")), [0xff, 0xfe]).unwrap();
     }
     let err = propose::propose(ws.path(), "binaries", from.path()).unwrap_err();
-    assert_eq!(err.lines().count(), 11, "{err}");
-    assert!(err.ends_with("... and 20 more"), "{err}");
+    assert_eq!(err.message.lines().count(), 11, "{err}");
+    assert!(err.message.ends_with("... and 20 more"), "{err}");
 }

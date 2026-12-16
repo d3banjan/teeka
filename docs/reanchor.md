@@ -36,7 +36,7 @@ One JSON object per input line, in order, flushed after each.
 | `via` | how it was found: `position` (the old place still holds it), `quote` (exact search), `fuzzy` (approximate search) or `none` |
 
 A line that is not a valid case stops the run with `teeka: line N: ...` on
-stderr and exit code 1.
+stderr and exit code 2; one that cannot be read or written, exit code 5.
 
 ## From Python
 

@@ -2,6 +2,7 @@
 //! needs besides its own. Approved files are written here, read-only; the
 //! store never writes them.
 
+use crate::error::Error;
 use std::path::Path;
 pub use teeka_store::HashCheck as FileState;
 use teeka_store::handle::Root;
@@ -18,16 +19,16 @@ pub struct Status {
 
 /// `teeka status`: open proposals, and every tracked file whose bytes on
 /// disk are not the approved text.
-pub fn status(workspace: &Path) -> Result<Status, String> {
-    let store = Store::open(workspace).map_err(|e| e.to_string())?;
+pub fn status(workspace: &Path) -> Result<Status, Error> {
+    let store = Store::open(workspace)?;
     let mut proposals = Vec::new();
-    for p in store.proposals().map_err(|e| e.to_string())? {
-        let intent = store.proposal(p).map_err(|e| e.to_string())?.intent;
+    for p in store.proposals()? {
+        let intent = store.proposal(p)?.intent;
         proposals.push((p, intent));
     }
     let mut files = Vec::new();
-    for path in store.tracked().map_err(|e| e.to_string())? {
-        match store.check(&path).map_err(|e| format!("{path}: {e}"))? {
+    for path in store.tracked()? {
+        match store.check(&path).map_err(|e| Error::from(e).at(&path))? {
             FileState::Clean => {}
             state => files.push((path, state)),
         }
@@ -47,15 +48,18 @@ pub fn status(workspace: &Path) -> Result<Status, String> {
 /// teeka, is new to teeka but already on disk, or sits under a symlink
 /// (which could point outside the workspace). A file changed while
 /// approve runs is left as it is, and the error says so.
-pub fn approve(workspace: &Path, p: ProposalId) -> Result<Vec<String>, String> {
-    let mut store = Store::open(workspace).map_err(|e| e.to_string())?;
+pub fn approve(workspace: &Path, p: ProposalId) -> Result<Vec<String>, Error> {
+    let mut store = Store::open(workspace)?;
     // The folder the store opened, not the path again: what is checked
     // and what is written are in one folder.
     let files = store.files().try_clone().map_err(|e| e.to_string())?;
-    let paths = store.changed_paths(p).map_err(|e| e.to_string())?;
-    let tracked = store.tracked().map_err(|e| e.to_string())?;
+    let paths = store.changed_paths(p)?;
+    let tracked = store.tracked()?;
     // Every problem at once, so one run names all there is to fix.
     let mut problems = Vec::new();
+    // Whether one is a tracked file changed outside teeka, which status
+    // lists; a new file already on disk is not one.
+    let mut overwrites = false;
     // Each file as checked, to see it is still so just before it is
     // replaced.
     let mut checked = std::collections::HashMap::new();
@@ -68,10 +72,12 @@ pub fn approve(workspace: &Path, p: ProposalId) -> Result<Vec<String>, String> {
             .is_some();
         checked.insert(path, now);
         let ok = if tracked.contains(path) {
-            matches!(
-                store.check(path).map_err(|e| format!("{path}: {e}"))?,
+            let ok = matches!(
+                store.check(path).map_err(|e| Error::from(e).at(path))?,
                 FileState::Clean | FileState::Unbaked | FileState::Missing
-            )
+            );
+            overwrites |= !ok;
+            ok
         } else {
             !on_disk
         };
@@ -86,14 +92,18 @@ pub fn approve(workspace: &Path, p: ProposalId) -> Result<Vec<String>, String> {
         }
     }
     if !problems.is_empty() {
-        return Err(problems.join("\n"));
+        let e = Error::refused(problems.join("\n"));
+        return Err(match overwrites {
+            true => e.next("teeka status"),
+            false => e,
+        });
     }
     // Every text first, so a failure here stages nothing.
     let mut texts = Vec::new();
     for path in &paths {
         let text = store
             .render(path, Channel::Proposal(p))
-            .map_err(|e| format!("{path}: {e}"))?
+            .map_err(|e| Error::from(e).at(path))?
             .text();
         texts.push((path, text));
     }
@@ -119,7 +129,7 @@ pub fn approve(workspace: &Path, p: ProposalId) -> Result<Vec<String>, String> {
             Ok(folders) => made.extend(folders),
             Err(e) => {
                 undo(&staged, &made);
-                return Err(format!("{path}: {e}"));
+                return Err(Error::from(e).at(path));
             }
         }
         staged.push((path, tmp, text));
@@ -129,11 +139,14 @@ pub fn approve(workspace: &Path, p: ProposalId) -> Result<Vec<String>, String> {
         // Approved all the same: its files are written by `teeka write`.
         Err(e @ teeka_store::Error::Approved(..)) => {
             undo(&staged, &made);
-            return Err(format!("{e}; run `teeka write` to write its files"));
+            return Err(
+                Error::refused(format!("{e}; run `teeka write` to write its files"))
+                    .next("teeka write"),
+            );
         }
         Err(e) => {
             undo(&staged, &made);
-            return Err(e.to_string());
+            return Err(e.into());
         }
     }
     let mut finish = || -> Result<(), String> {
@@ -161,18 +174,19 @@ pub fn approve(workspace: &Path, p: ProposalId) -> Result<Vec<String>, String> {
     if let Err(e) = finish() {
         // Temp files left behind would block the next approve.
         undo(&staged, &made);
-        return Err(format!(
+        return Err(Error::refused(format!(
             "{e}; {p} is approved: run `teeka write` to write the rest"
-        ));
+        ))
+        .next("teeka write"));
     }
     Ok(paths)
 }
 
 /// `teeka deny P`: close proposal `p` without approving it. Nothing is
 /// written; the files it added are free for another proposal.
-pub fn deny(workspace: &Path, p: ProposalId) -> Result<(), String> {
-    let mut store = Store::open(workspace).map_err(|e| e.to_string())?;
-    store.deny(p).map_err(|e| e.to_string())
+pub fn deny(workspace: &Path, p: ProposalId) -> Result<(), Error> {
+    let mut store = Store::open(workspace)?;
+    Ok(store.deny(p)?)
 }
 
 /// `teeka write`: write every approved file that is not on disk yet, or
@@ -181,8 +195,8 @@ pub fn deny(workspace: &Path, p: ProposalId) -> Result<(), String> {
 /// an approve that stopped partway). Any other file changed outside teeka
 /// is left alone; `teeka status` shows it. Returns the files written. A
 /// file that cannot be written is reported after the rest are written.
-pub fn write(workspace: &Path) -> Result<Vec<String>, String> {
-    let mut store = Store::open(workspace).map_err(|e| e.to_string())?;
+pub fn write(workspace: &Path) -> Result<Vec<String>, Error> {
+    let mut store = Store::open(workspace)?;
     // The folder the store opened, not the path again: what is checked
     // and what is written are in one folder.
     let files = store.files().try_clone().map_err(|e| e.to_string())?;
@@ -190,7 +204,7 @@ pub fn write(workspace: &Path) -> Result<Vec<String>, String> {
     // A file that cannot be written does not stop the rest: every failure
     // is reported at the end.
     let mut failed = Vec::new();
-    for path in store.tracked().map_err(|e| e.to_string())? {
+    for path in store.tracked()? {
         match write_one(&mut store, &files, workspace, &path) {
             Ok(true) => written.push(path),
             Ok(false) => {}
@@ -200,12 +214,12 @@ pub fn write(workspace: &Path) -> Result<Vec<String>, String> {
     if failed.is_empty() {
         return Ok(written);
     }
-    Err(format!(
+    Err(Error::from(format!(
         "wrote {} files; could not write {}:\n{}",
         written.len(),
         failed.len(),
         failed.join("\n")
-    ))
+    )))
 }
 
 /// Write `path` if it needs it; `false` if it is clean or changed outside

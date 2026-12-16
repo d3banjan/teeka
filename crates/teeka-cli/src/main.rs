@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::process::ExitCode;
+use teeka_cli::error::Error;
 use teeka_core::anchor::{
     Options, Status, TextAnchor, TextPositionSelector, TextQuoteSelector, Via, reanchor,
 };
@@ -53,7 +54,7 @@ struct Answer {
     via: Via,
 }
 
-fn run() -> Result<(), String> {
+fn run() -> Result<(), Error> {
     let opts = Options::default();
     let mut out = io::stdout().lock();
     for (n, line) in io::stdin().lock().lines().enumerate() {
@@ -61,7 +62,8 @@ fn run() -> Result<(), String> {
         if line.trim().is_empty() {
             continue;
         }
-        let c: Case = serde_json::from_str(&line).map_err(|e| format!("line {}: {e}", n + 1))?;
+        let c: Case = serde_json::from_str(&line)
+            .map_err(|e| Error::usage(format!("line {}: {e}", n + 1)))?;
         let a = TextAnchor {
             source: String::new(),
             quote: TextQuoteSelector {
@@ -111,7 +113,7 @@ const USAGE: &str = "usage:
   teeka tune (not implemented yet)";
 
 /// `teeka import ...`, run in the current directory as the workspace.
-fn import(args: &[&str]) -> Result<(), String> {
+fn import(args: &[&str]) -> Result<(), Error> {
     use teeka_cli::import;
     let workspace = Path::new(".");
     match args {
@@ -138,7 +140,7 @@ fn import(args: &[&str]) -> Result<(), String> {
                 .strip_prefix('i')
                 .and_then(|n| n.parse().ok())
                 .map(import::ImportId)
-                .ok_or_else(|| format!("not an import id: {id}"))?;
+                .ok_or_else(|| Error::usage(format!("not an import id: {id}")))?;
             let plan = import::read_plan(workspace, id)?;
             let done = import::apply(workspace, &plan)?;
             println!(
@@ -155,14 +157,14 @@ fn import(args: &[&str]) -> Result<(), String> {
                 done.proposal
             );
         }
-        _ => return Err(USAGE.into()),
+        _ => return Err(Error::usage(USAGE)),
     }
     Ok(())
 }
 
 /// `teeka propose -m INTENT DIR`, in the current directory as the
 /// workspace. `-m` may come before or after DIR.
-fn propose(intent: &str, from: &str) -> Result<(), String> {
+fn propose(intent: &str, from: &str) -> Result<(), Error> {
     let done = teeka_cli::propose::propose(Path::new("."), intent, Path::new(from))?;
     println!(
         "opened {} \"{}\": {} new, {} changed",
@@ -180,7 +182,7 @@ fn propose(intent: &str, from: &str) -> Result<(), String> {
 
 /// `teeka edit`: open `path` in the person's editor and stage what they
 /// save, on a new proposal with `intent` or on open proposal `to`.
-fn edit(target: teeka_cli::edit::Target, path: &str) -> Result<(), String> {
+fn edit(target: teeka_cli::edit::Target, path: &str) -> Result<(), Error> {
     use teeka_cli::edit::{Outcome, Target};
     let done = teeka_cli::edit::edit(Path::new("."), target, path, teeka_cli::edit::system_editor)?;
     let (what, p) = match (done.outcome, done.proposal) {
@@ -204,7 +206,7 @@ fn edit(target: teeka_cli::edit::Target, path: &str) -> Result<(), String> {
 /// `teeka show P [PATH]`: the intent, the files with what happens to
 /// each, then each diff. A file approving would be refused for goes to
 /// stderr.
-fn show(p: &str, only: Option<&str>) -> Result<(), String> {
+fn show(p: &str, only: Option<&str>) -> Result<(), Error> {
     use teeka_cli::show::Kind;
     let p = proposal_id(p)?;
     let shown = teeka_cli::show::show(Path::new("."), p, only)?;
@@ -231,14 +233,11 @@ fn show(p: &str, only: Option<&str>) -> Result<(), String> {
 }
 
 /// `teeka check`: one line per problem on stdout; exits 1 if any
-/// citation is broken (a warning alone does not fail), 2 if it could not
-/// run.
+/// citation is broken (a warning alone does not fail), and as any error
+/// does if it could not run.
 fn check() -> ExitCode {
     match teeka_cli::check::check(Path::new(".")) {
-        Err(e) => {
-            eprintln!("teeka: {}", safe_lines(&e));
-            ExitCode::from(2)
-        }
+        Err(e) => fail(&e.into()),
         Ok(report) => {
             for f in &report.findings {
                 let detail = if f.detail.is_empty() {
@@ -270,15 +269,15 @@ fn check() -> ExitCode {
 }
 
 /// `p<n>` as a proposal id.
-fn proposal_id(p: &str) -> Result<teeka_store::ProposalId, String> {
+fn proposal_id(p: &str) -> Result<teeka_store::ProposalId, Error> {
     p.strip_prefix('p')
         .and_then(|n| n.parse().ok())
         .map(teeka_store::ProposalId)
-        .ok_or_else(|| format!("not a proposal id: {p}"))
+        .ok_or_else(|| Error::usage(format!("not a proposal id: {p}")))
 }
 
 /// `teeka approve P`, in the current directory as the workspace.
-fn approve(p: &str) -> Result<(), String> {
+fn approve(p: &str) -> Result<(), Error> {
     let id = proposal_id(p)?;
     let written = teeka_cli::workspace::approve(Path::new("."), id)?;
     println!("approved {id}; wrote {} files, read-only", written.len());
@@ -286,7 +285,7 @@ fn approve(p: &str) -> Result<(), String> {
 }
 
 /// `teeka deny P`: close a proposal without approving it.
-fn deny(p: &str) -> Result<(), String> {
+fn deny(p: &str) -> Result<(), Error> {
     let id = proposal_id(p)?;
     teeka_cli::workspace::deny(Path::new("."), id)?;
     println!("denied {id}");
@@ -294,14 +293,14 @@ fn deny(p: &str) -> Result<(), String> {
 }
 
 /// `teeka write`: write approved files not on disk yet.
-fn write() -> Result<(), String> {
+fn write() -> Result<(), Error> {
     let written = teeka_cli::workspace::write(Path::new("."))?;
     println!("wrote {} files, read-only", written.len());
     Ok(())
 }
 
 /// `teeka status`: open proposals, then files not as approved.
-fn status() -> Result<(), String> {
+fn status() -> Result<(), Error> {
     use teeka_cli::workspace::FileState;
     let s = teeka_cli::workspace::status(Path::new("."))?;
     for (p, intent) in &s.proposals {
@@ -323,21 +322,23 @@ fn status() -> Result<(), String> {
 /// which must number `N`. `None` for the reason when there is no `-m`.
 fn with_reason<'a, const N: usize>(
     args: &[&'a str],
-) -> Result<([&'a str; N], Option<&'a str>), String> {
+) -> Result<([&'a str; N], Option<&'a str>), Error> {
     let mut rest = Vec::new();
     let mut why = None;
     let mut args = args.iter();
     while let Some(&a) = args.next() {
         if a == "-m" {
-            let reason = args.next().ok_or("-m needs a reason after it")?;
+            let reason = args
+                .next()
+                .ok_or_else(|| Error::usage("-m needs a reason after it"))?;
             if why.replace(*reason).is_some() {
-                return Err("give -m once".into());
+                return Err(Error::usage("give -m once"));
             }
         } else {
             rest.push(a);
         }
     }
-    let rest: [&str; N] = rest.try_into().map_err(|_| USAGE.to_string())?;
+    let rest: [&str; N] = rest.try_into().map_err(|_| Error::usage(USAGE))?;
     Ok((rest, why))
 }
 
@@ -377,7 +378,7 @@ fn one_line(s: &str) -> String {
 }
 
 /// `teeka settings ...`, in the current directory as the workspace.
-fn settings(args: &[&str]) -> Result<(), String> {
+fn settings(args: &[&str]) -> Result<(), Error> {
     use teeka_cli::settings::{read, record};
     use teeka_settings::{Change, KEYS, Layer, Source, resolve};
     let workspace = Path::new(".");
@@ -403,7 +404,7 @@ fn settings(args: &[&str]) -> Result<(), String> {
                 _ => KEYS.iter().map(|k| k.name).collect(),
             };
             for name in names {
-                let r = resolve(&log, name, None)?;
+                let r = resolve(&log, name, None).map_err(Error::usage)?;
                 for note in &r.ignored {
                     eprintln!("teeka: {note}");
                 }
@@ -426,7 +427,7 @@ fn settings(args: &[&str]) -> Result<(), String> {
             }
         }
         ["get", name] => {
-            let r = resolve(&read(workspace)?, name, None)?;
+            let r = resolve(&read(workspace)?, name, None).map_err(Error::usage)?;
             for note in &r.ignored {
                 eprintln!("teeka: {note}");
             }
@@ -434,21 +435,23 @@ fn settings(args: &[&str]) -> Result<(), String> {
         }
         ["set", rest @ ..] => {
             let ([name, value], why) = with_reason(rest)?;
-            let why = why.ok_or_else(|| format!("{name}: a change needs a reason (-m WHY)"))?;
+            let why = why
+                .ok_or_else(|| Error::usage(format!("{name}: a change needs a reason (-m WHY)")))?;
             let value: f64 = value
                 .parse()
-                .map_err(|_| format!("{name}: not a number: {value}"))?;
+                .map_err(|_| Error::usage(format!("{name}: not a number: {value}")))?;
             record(workspace, user(name, Some(value), why))?;
         }
         ["unset", rest @ ..] => {
             let ([name], why) = with_reason(rest)?;
-            let why = why.ok_or_else(|| format!("{name}: a change needs a reason (-m WHY)"))?;
+            let why = why
+                .ok_or_else(|| Error::usage(format!("{name}: a change needs a reason (-m WHY)")))?;
             record(workspace, user(name, None, why))?;
         }
         ["history", name] => {
             let log = read(workspace)?;
             // Refuses a name teeka doesn't know, rather than print nothing.
-            resolve(&log, name, None)?;
+            resolve(&log, name, None).map_err(Error::usage)?;
             for e in log.history(name) {
                 let evidence = e.evidence.as_deref().map(|e| format!("\t{}", one_line(e)));
                 let layer = match e.layer {
@@ -466,9 +469,25 @@ fn settings(args: &[&str]) -> Result<(), String> {
                 );
             }
         }
-        _ => return Err(USAGE.into()),
+        _ => return Err(Error::usage(USAGE)),
     }
     Ok(())
+}
+
+/// Report `e` on stderr: its message, then the command to run next if
+/// there is one. Returns its class's exit code.
+fn fail(e: &Error) -> ExitCode {
+    eprintln!("teeka: {}", safe_lines(&e.message));
+    // Printed as it is, so it runs as shown; one that would need
+    // escaping to print safely is left out rather than shown wrong.
+    let printable = |n: &&String| {
+        !n.chars()
+            .any(|c| c.is_control() || teeka_cli::show::hidden(c))
+    };
+    if let Some(next) = e.next.as_ref().filter(printable) {
+        eprintln!("next: {next}");
+    }
+    ExitCode::from(e.class.exit_code())
 }
 
 fn main() -> ExitCode {
@@ -493,7 +512,9 @@ fn main() -> ExitCode {
         ["status"] => status(),
         ["settings", rest @ ..] => settings(rest),
         // Scaffolding: #13 refits tuned settings from logged cases here.
-        ["tune"] => Err("teeka tune is not implemented yet (d3banjan/teeka#13)".into()),
+        ["tune"] => Err(Error::from(
+            "teeka tune is not implemented yet (d3banjan/teeka#13)",
+        )),
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
@@ -501,9 +522,6 @@ fn main() -> ExitCode {
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("teeka: {}", safe_lines(&e));
-            ExitCode::FAILURE
-        }
+        Err(e) => fail(&e),
     }
 }

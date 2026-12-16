@@ -2,6 +2,7 @@
 //! its change log (see [`teeka_settings`]). Every file access goes
 //! through a workspace handle that never follows a symlink.
 
+use crate::error::Error;
 use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -33,22 +34,24 @@ struct Lock<'a>(&'a Root);
 impl<'a> Lock<'a> {
     /// Take the lock by creating its file, which must not exist, waiting
     /// up to [`LOCK_WAIT`] for another run to drop it.
-    fn take(root: &'a Root, workspace: &Path) -> Result<Lock<'a>, String> {
+    fn take(root: &'a Root, workspace: &Path) -> Result<Lock<'a>, Error> {
         let start = Instant::now();
         loop {
             match root.create_new(LOCK_PATH, b"", false) {
                 Ok(_) => return Ok(Lock(root)),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                     if start.elapsed() >= LOCK_WAIT {
-                        return Err(format!(
+                        return Err(Error::refused(format!(
                             "{} is held by another teeka run (or one that was killed); \
                              if none is running, remove it and run again",
                             workspace.join(LOCK_PATH).display()
-                        ));
+                        )));
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                Err(e) => return Err(format!("{}: {e}", workspace.join(LOCK_PATH).display())),
+                Err(e) => {
+                    return Err(format!("{}: {e}", workspace.join(LOCK_PATH).display()).into());
+                }
             }
         }
     }
@@ -64,12 +67,15 @@ impl Drop for Lock<'_> {
 /// lock. Its time is taken once the lock is held, so the log's times
 /// follow its line order. The file is replaced whole, so a crash leaves
 /// either the old log or the new one.
-pub fn record(workspace: &Path, change: Change) -> Result<(), String> {
+pub fn record(workspace: &Path, change: Change) -> Result<(), Error> {
     let path = workspace.join(LOG_PATH);
-    // A change the log as it stands refuses fails here, before the
-    // workspace's .teeka folder or the lock is created. It is checked
-    // again under the lock, against the log as it is then.
-    read(workspace)?.record(change.clone(), "")?;
+    // A change the log as it stands refuses (an unknown key, a value out
+    // of range, unsetting what is not set) fails here, as bad usage,
+    // before the workspace's .teeka folder or the lock is created. It is
+    // checked again under the lock, against the log as it is then.
+    read(workspace)?
+        .record(change.clone(), "")
+        .map_err(Error::usage)?;
     let root = Root::create(workspace).map_err(|e| format!("{}: {e}", workspace.display()))?;
     let _lock = Lock::take(&root, workspace)?;
     let mut text = root
@@ -77,7 +83,7 @@ pub fn record(workspace: &Path, change: Change) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", path.display()))?
         .unwrap_or_default();
     let mut log = Log::parse(&text)?;
-    let line = log.record(change, &now())?;
+    let line = log.record(change, &now()).map_err(Error::usage)?;
     // A last line written without its newline (by hand, or by another
     // tool) stays a line of its own.
     if !text.is_empty() && !text.ends_with('\n') {
@@ -85,7 +91,7 @@ pub fn record(workspace: &Path, change: Change) -> Result<(), String> {
     }
     text += &line;
     root.write(LOG_PATH, text.as_bytes())
-        .map_err(|e| format!("{}: {e}", path.display()))
+        .map_err(|e| format!("{}: {e}", path.display()).into())
 }
 
 /// Now, on this machine's clock and in its time zone, as RFC 3339.

@@ -2,6 +2,7 @@
 //! before approving it: its intent, its files, and a unified diff of each
 //! against the approved text, as `git show` prints a commit.
 
+use crate::error::Error;
 use imara_diff::intern::{InternedInput, Token};
 use imara_diff::sources::lines_with_terminator;
 use imara_diff::{Algorithm, diff};
@@ -44,10 +45,10 @@ pub struct Shown {
 
 /// `teeka show`: see the module docs. With `only`, just that file, which
 /// the proposal must change.
-pub fn show(workspace: &Path, p: ProposalId, only: Option<&str>) -> Result<Shown, String> {
-    let store = Store::open(workspace).map_err(|e| e.to_string())?;
-    let intent = store.proposal(p).map_err(|e| e.to_string())?.intent;
-    let mut paths = store.changed_paths(p).map_err(|e| e.to_string())?;
+pub fn show(workspace: &Path, p: ProposalId, only: Option<&str>) -> Result<Shown, Error> {
+    let store = Store::open(workspace)?;
+    let intent = store.proposal(p)?.intent;
+    let mut paths = store.changed_paths(p)?;
     if let Some(only) = only {
         let mut rel = only;
         while let Some(rest) = rel.strip_prefix("./") {
@@ -55,22 +56,23 @@ pub fn show(workspace: &Path, p: ProposalId, only: Option<&str>) -> Result<Shown
         }
         let only = teeka_store::canonical(rel);
         if !paths.contains(&only) {
-            return Err(format!("{p} does not change {only}"));
+            return Err(Error::not_found(format!("{p} does not change {only}"))
+                .next(format!("teeka show {p}")));
         }
         paths = vec![only];
     }
-    let tracked = store.tracked().map_err(|e| e.to_string())?;
+    let tracked = store.tracked()?;
     let mut files = Vec::new();
     for path in paths {
         let after = store
             .render(&path, Channel::Proposal(p))
-            .map_err(|e| format!("{path}: {e}"))?
+            .map_err(|e| Error::from(e).at(&path))?
             .text();
         let before = match tracked.contains(&path) {
             true => Some(
                 store
                     .render(&path, Channel::Main)
-                    .map_err(|e| format!("{path}: {e}"))?
+                    .map_err(|e| Error::from(e).at(&path))?
                     .text(),
             ),
             false => None,
@@ -84,7 +86,7 @@ pub fn show(workspace: &Path, p: ProposalId, only: Option<&str>) -> Result<Shown
             path,
         });
     }
-    let approved_since = store.approved_since(p).map_err(|e| e.to_string())?;
+    let approved_since = store.approved_since(p)?;
     Ok(Shown {
         intent,
         files,

@@ -2,6 +2,7 @@
 
 pub mod check;
 pub mod edit;
+pub mod error;
 pub mod import;
 pub mod propose;
 pub mod settings;
