@@ -711,14 +711,33 @@ impl Store {
     /// folder only another open proposal adds), so a caller can refuse
     /// before it opens anything.
     pub fn check_new_files(&self, paths: &[&str]) -> Result<()> {
+        self.check_new(None, paths)
+    }
+
+    /// [`Store::check_new_files`] for adding `paths` to open proposal
+    /// `p`: what `p` already holds counts as its own, as
+    /// [`Store::stage_files`] counts it.
+    pub fn check_new_files_on(&self, p: ProposalId, paths: &[&str]) -> Result<()> {
+        self.proposal(p)?;
+        self.check_new(Some(p), paths)
+    }
+
+    fn check_new(&self, on: Option<ProposalId>, paths: &[&str]) -> Result<()> {
         for path in paths {
             check_path(path)?;
         }
         let txn = self.txn()?;
-        let mut alive = self.files_alive_on(&txn, &[open_channel(&txn, Channel::Main)?])?;
+        let mut here = vec![open_channel(&txn, Channel::Main)?];
+        here.extend(
+            on.map(|p| open_channel(&txn, Channel::Proposal(p)))
+                .transpose()?,
+        );
+        let mut alive = self.files_alive_on(&txn, &here)?;
         let mut open = Vec::new();
         for q in self.proposals()? {
-            open.push(open_channel(&txn, Channel::Proposal(q))?);
+            if Some(q) != on {
+                open.push(open_channel(&txn, Channel::Proposal(q))?);
+            }
         }
         let theirs = self.files_alive_on(&txn, &open)?;
         for path in paths {
