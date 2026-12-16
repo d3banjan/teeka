@@ -1088,6 +1088,7 @@ name = "teeka-cli"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "imara-diff",
  "jiff",
  "pulldown-cmark",
  "serde",

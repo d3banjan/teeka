@@ -10,8 +10,9 @@
   raw files won, with exact line spans for citation) and with the
   marker work (markers come back as proposals). Read those
   first; don't design from this repo alone.
-- The read side (`teeka find`, `show`, `refs`) comes later and builds on
-  what the write side writes.
+- The read side (`teeka find`, `refs`, and `show` for notes) comes later
+  and builds on what the write side writes. `teeka show PROPOSAL` is
+  already built, for reviewing a proposal.
 - Only notes are entities. Code is cited by commit and path; linking notes
   to code symbols and their uses is a later item.
 
