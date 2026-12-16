@@ -354,7 +354,8 @@ $ teeka show p3 --json
 A file's `state` is `unwritten`, `changed_outside` or `missing`; a
 file's `kind` is `added` or `changed`; a finding's `problem` is
 `missing`, `absolute`, `outside`, `line_out_of_range`, `unknown_commit`,
-`changed`, `untracked`, `added_later` or `drifted_quote`, and `breaks`
+`changed`, `moved`, `deleted`, `untracked`, `added_later` or
+`drifted_quote`, and `breaks`
 says whether it fails the check. With `--json`, an error is one JSON
 object on stderr:
 

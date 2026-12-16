@@ -19,6 +19,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::rc::Rc;
+use teeka_core::anchor::{self, Alignments, Snapshot, Status, reanchor_history};
 use teeka_store::{Channel, Store};
 
 /// What is wrong with a reference.
@@ -34,8 +35,14 @@ pub enum Problem {
     LineOutOfRange,
     /// A commit the source repository does not have.
     UnknownCommit,
-    /// A cited source file that changed after the import commit.
+    /// A cited source file that changed after the import commit: for a
+    /// citation with lines, the lines themselves were edited or deleted.
     Changed,
+    /// Cited lines whose text is unchanged but now sits at other lines.
+    Moved,
+    /// A cited source file that was there at the import commit and has
+    /// been deleted (or renamed) since.
+    Deleted,
     /// A cited file in the source's working tree but not in its history
     /// (ignored or untracked): it can be read, not verified.
     Untracked,
@@ -56,6 +63,8 @@ impl Problem {
             Problem::LineOutOfRange => "line out of range",
             Problem::UnknownCommit => "unknown commit",
             Problem::Changed => "changed since import",
+            Problem::Moved => "moved since import",
+            Problem::Deleted => "deleted since import",
             Problem::Untracked => "not in the source's history",
             Problem::AddedLater => "added to the source after import",
             Problem::DriftedQuote => "drifted quote",
@@ -71,6 +80,8 @@ impl Problem {
             Problem::LineOutOfRange => "line_out_of_range",
             Problem::UnknownCommit => "unknown_commit",
             Problem::Changed => "changed",
+            Problem::Moved => "moved",
+            Problem::Deleted => "deleted",
             Problem::Untracked => "untracked",
             Problem::AddedLater => "added_later",
             Problem::DriftedQuote => "drifted_quote",
@@ -195,8 +206,8 @@ struct Source {
     /// Submodule paths at the import commit: citations into them are not
     /// followed.
     submodules: Vec<String>,
-    /// Files that differ between the import commit and the source's HEAD
-    /// (a renamed file counts as deleted).
+    /// Files that differ between the import commit and the source's
+    /// working tree, committed or not (a renamed file counts as deleted).
     changed: HashSet<String>,
     /// Every commit the source knows, sorted.
     commits: Vec<String>,
@@ -210,6 +221,44 @@ struct Source {
     links: HashSet<String>,
     blobs: Blobs,
     texts: HashMap<String, Option<Rc<Text>>>,
+    /// Whether [`Source::changed`] and the latest copies come from the
+    /// working tree; else from HEAD.
+    has_worktree: bool,
+    /// Each followed file's history, see [`Source::history`].
+    histories: HashMap<String, Option<Rc<Vec<Snapshot>>>>,
+    alignments: Alignments,
+}
+
+/// Where cited lines are in the source's latest copy.
+enum Follow {
+    /// The same lines, with the same text.
+    Same,
+    /// The same text, now at these lines.
+    Moved((usize, usize)),
+    /// Edited, or new text added to them; now around these lines.
+    Edited((usize, usize)),
+    /// The diff walk and the context search disagree, or several copies
+    /// fit: a person has to look.
+    Unsure,
+    /// Gone.
+    Deleted,
+}
+
+/// Code-point offset where each line starts, then the text's length: line
+/// `n` (from 1) is `starts[n - 1]..starts[n]`, with its newline.
+fn line_starts(text: &str) -> Vec<usize> {
+    let mut starts = vec![0];
+    let mut n = 0;
+    for c in text.chars() {
+        n += 1;
+        if c == '\n' {
+            starts.push(n);
+        }
+    }
+    if starts[starts.len() - 1] != n {
+        starts.push(n);
+    }
+    starts
 }
 
 impl Source {
@@ -232,10 +281,17 @@ impl Source {
                 files.push(path.to_string());
             }
         }
-        let changed = import::git(
-            dir,
-            &["diff", "--name-only", "--no-renames", "-z", commit, "HEAD"],
-        )?
+        // Against the working tree, so an edit not committed yet counts;
+        // against HEAD where there is no working tree.
+        let worktree = import::git(dir, &["diff", "--name-only", "--no-renames", "-z", commit]);
+        let has_worktree = worktree.is_ok();
+        let changed = match worktree {
+            Ok(names) => names,
+            Err(_) => import::git(
+                dir,
+                &["diff", "--name-only", "--no-renames", "-z", commit, "HEAD"],
+            )?,
+        }
         .split_terminator('\0')
         .map(String::from)
         .collect();
@@ -282,6 +338,9 @@ impl Source {
             links,
             blobs,
             texts: HashMap::new(),
+            histories: HashMap::new(),
+            alignments: Alignments::new(),
+            has_worktree,
         })
     }
 
@@ -306,11 +365,225 @@ impl Source {
         self.commits.get(at).is_some_and(|c| c.starts_with(prefix))
     }
 
+    /// Where lines `first..=last` of `path` at the import commit are in its
+    /// latest copy, carried through every first-parent commit since the
+    /// import commit that changed the file (or straight from the import
+    /// commit when HEAD does not descend from it). `None` when there is
+    /// nothing to follow: the file is gone, a symlink, not a plain file or
+    /// not UTF-8, or the lines are blank or past its end.
+    fn follow(&mut self, path: &str, first: usize, last: usize) -> Option<Follow> {
+        let history = self.history(path)?;
+        let old = history[0].text();
+        let starts = line_starts(old);
+        let first = first.max(1);
+        if first > last || last >= starts.len() {
+            return None;
+        }
+        // Blank lines at either end of the range are not anchored: a span
+        // can't end on one, so they are put back around the answer.
+        let chars: Vec<char> = old.chars().collect();
+        let blank = |n: usize| {
+            chars[starts[n - 1]..starts[n]]
+                .iter()
+                .all(|c| c.is_whitespace())
+        };
+        let (cited_first, cited_last) = (first, last);
+        let (mut first, mut last) = (first, last);
+        while first <= last && blank(first) {
+            first += 1;
+        }
+        while last >= first && blank(last) {
+            last -= 1;
+        }
+        if first > last {
+            return None;
+        }
+        let start = starts[first - 1];
+        let end = starts[last] - usize::from(chars[starts[last] - 1] == '\n');
+        let opts = anchor::Options::default();
+        let a = anchor::anchor(&history[0], start..end, &opts).ok()?;
+        let refs: Vec<&Snapshot> = history.iter().collect();
+        let r = reanchor_history(&a, &refs, &opts, &mut self.alignments);
+        let latest = history[history.len() - 1].text();
+        let new = line_starts(latest);
+        let at = |span: &std::ops::Range<usize>| {
+            let line = |c: usize| new.partition_point(|&s| s <= c);
+            (
+                line(span.start).saturating_sub(first - cited_first).max(1),
+                line(span.end.max(span.start + 1) - 1) + (cited_last - last),
+            )
+        };
+        let now: Vec<char> = latest.chars().collect();
+        let blank_now = |n: usize| {
+            n >= 1 && n < new.len() && now[new[n - 1]..new[n]].iter().all(|c| c.is_whitespace())
+        };
+        // Whole lines still: text added on the same line, even after a
+        // space, is an edit of the cited line; so is text on a blank line
+        // the range began or ended with.
+        let whole = |span: &std::ops::Range<usize>| {
+            let line = |c: usize| new.partition_point(|&s| s <= c);
+            let (s, e) = (line(span.start), line(span.end.max(span.start + 1) - 1));
+            new.binary_search(&span.start).is_ok()
+                && now.get(span.end).is_none_or(|&c| c == '\n' || c == '\r')
+                && (s.saturating_sub(first - cited_first)..s).all(&blank_now)
+                && s > first - cited_first
+                && (e + 1..=e + (cited_last - last)).all(&blank_now)
+        };
+        Some(match (r.status, r.span) {
+            (Status::Unchanged | Status::Moved, Some(span)) if !whole(&span) => {
+                Follow::Edited(at(&span))
+            }
+            (Status::Unchanged | Status::Moved, Some(span))
+                if at(&span) == (cited_first, cited_last) =>
+            {
+                Follow::Same
+            }
+            (Status::Unchanged | Status::Moved, Some(span)) => Follow::Moved(at(&span)),
+            (Status::Changed, Some(span)) => Follow::Edited(at(&span)),
+            (Status::Ambiguous, _) => Follow::Unsure,
+            _ => Follow::Deleted,
+        })
+    }
+
+    /// The file's latest copy: in the working tree, with edits not
+    /// committed yet, or at HEAD where there is no working tree or a sparse
+    /// checkout leaves it out. `None` when it is gone, not a plain file,
+    /// or not UTF-8.
+    fn latest(&mut self, path: &str) -> Option<String> {
+        if !self.has_worktree || self.skipped(path) {
+            return self.blobs.read("HEAD", path);
+        }
+        let file = self.root.join(path);
+        if !std::fs::symlink_metadata(&file).ok()?.is_file() {
+            return None;
+        }
+        std::fs::read_to_string(file).ok()
+    }
+
+    /// Whether a sparse checkout keeps `path` out of the working tree.
+    fn skipped(&self, path: &str) -> bool {
+        import::git(
+            &self.root,
+            &["--literal-pathspecs", "ls-files", "-v", "--", path],
+        )
+        .is_ok_and(|out| out.starts_with("S "))
+    }
+
+    /// Whether a file of the import commit is gone from the latest tree.
+    /// A parent folder replaced by a file counts as gone.
+    fn deleted(&self, path: &str) -> bool {
+        let at_head =
+            || import::git(&self.root, &["cat-file", "-e", &format!("HEAD:{path}")]).is_ok();
+        if !self.has_worktree {
+            return !at_head();
+        }
+        match std::fs::symlink_metadata(self.root.join(path)) {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                !(self.skipped(path) && at_head())
+            }
+            _ => false,
+        }
+    }
+
+    /// The file at the import commit, then after each first-parent commit
+    /// since it, up to HEAD, that changed the file, ending with its latest
+    /// copy. Kept per path. Snapshot ids name the path as well as the
+    /// commit: one cache serves every file of the source.
+    fn history(&mut self, path: &str) -> Option<Rc<Vec<Snapshot>>> {
+        if let Some(h) = self.histories.get(path) {
+            return h.clone();
+        }
+        let h = self.read_history(path).map(Rc::new);
+        self.histories.insert(path.to_string(), h.clone());
+        h
+    }
+
+    fn read_history(&mut self, path: &str) -> Option<Vec<Snapshot>> {
+        if self.links.contains(path) {
+            return None;
+        }
+        let first = self.blobs.read(&self.commit, path)?;
+        let latest = self.latest(path)?;
+        let range = format!("{}..HEAD", self.commit);
+        let descends = import::git_command(&self.root)
+            .args(["merge-base", "--is-ancestor", &self.commit, "HEAD"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        let log = if descends {
+            import::git(
+                &self.root,
+                &[
+                    // A path is a path, never pathspec magic or a glob.
+                    "--literal-pathspecs",
+                    "log",
+                    "--first-parent",
+                    // Only commits that descend from the import commit: when
+                    // it came in through a merge's second parent, the
+                    // mainline before that merge never held its text.
+                    "--ancestry-path",
+                    "--reverse",
+                    "--no-renames",
+                    // Each commit's file mode after it, to read plain files
+                    // only.
+                    "--raw",
+                    "--format=commit %H",
+                    &range,
+                    "--",
+                    path,
+                ],
+            )
+            .ok()?
+        } else {
+            String::new()
+        };
+        let id = |rev: &str| format!("{rev}:{path}");
+        let mut out = vec![Snapshot::with_id(id(&self.commit), first)];
+        for c in plain_file_commits(&log) {
+            // A commit that deleted the file, or made it a symlink or a
+            // submodule, is skipped: the next one with a plain file is
+            // compared with the last one that had it.
+            if let Some(text) = self.blobs.read(c, path) {
+                if text != out[out.len() - 1].text() {
+                    out.push(Snapshot::with_id(id(c), text));
+                }
+            }
+        }
+        if latest != out[out.len() - 1].text() {
+            out.push(Snapshot::with_id(id("latest"), latest));
+        }
+        Some(out)
+    }
+
     fn in_submodule(&self, path: &str) -> bool {
         self.submodules
             .iter()
             .any(|m| path == m || path.starts_with(&format!("{m}/")))
     }
+}
+
+/// The commits in `git log --raw --format="commit %H"` output after which
+/// the file is a plain file (mode 100644 or 100755).
+fn plain_file_commits(log: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut commit = None;
+    for line in log.lines() {
+        if let Some(c) = line.strip_prefix("commit ") {
+            commit = Some(c);
+        } else if let Some(raw) = line.strip_prefix(':') {
+            let mode = raw.split(' ').nth(1).unwrap_or("");
+            if let (Some(c), true) = (commit.take(), mode.starts_with("100")) {
+                out.push(c);
+            }
+        }
+    }
+    out
 }
 
 /// An imported folder: the notes it copied, and its source, if it can be
@@ -638,8 +911,8 @@ enum Kind {
 struct Cite {
     /// The path, decoded, without lines or fragment.
     path: String,
-    /// The last line it names.
-    line: Option<usize>,
+    /// The first and last line it names.
+    lines: Option<(usize, usize)>,
     /// Whether it is from the root (`/docs/a.md` in a link).
     rooted: bool,
 }
@@ -917,7 +1190,7 @@ impl Checker<'_> {
                             // once it is found.
                             let cite = Cite {
                                 path: path.trim_end_matches('/').to_string(),
-                                line: lines.map(|(_, last)| last),
+                                lines,
                                 rooted: false,
                             };
                             out.extend(self.cite(
@@ -997,7 +1270,7 @@ impl Checker<'_> {
             ),
         };
         // `:0` names the whole file.
-        if let Some(line) = cite.line.filter(|&l| l > 0) {
+        if let Some((_, line)) = cite.lines.filter(|&(_, l)| l > 0) {
             if let Some(text) = self.text(&target, import) {
                 if line > text.lines.len() {
                     return Some(finding(
@@ -1023,13 +1296,46 @@ impl Checker<'_> {
             Some(Import {
                 source: Some(s), ..
             }),
-        ) = (&target, import.as_deref())
+        ) = (&target, import.as_deref_mut())
         {
-            if s.changed.contains(p) {
+            if s.changed.contains(p) && s.deleted(p) {
                 return Some(finding(
-                    Problem::Changed,
-                    format!("{p} differs from the import commit"),
+                    Problem::Deleted,
+                    format!("{p} was in the source at the import commit, and is gone now"),
                 ));
+            }
+            if s.changed.contains(p) {
+                let lines = cite.lines.filter(|&(_, l)| l > 0);
+                let span = |(a, b): (usize, usize)| {
+                    if a == b {
+                        format!("line {a}")
+                    } else {
+                        format!("lines {a}-{b}")
+                    }
+                };
+                return match lines.and_then(|(a, b)| s.follow(p, a, b).map(|f| (a, b, f))) {
+                    Some((_, _, Follow::Same)) => None,
+                    Some((a, b, Follow::Moved(now))) => Some(finding(
+                        Problem::Moved,
+                        format!("{} of {p}: now {}", span((a, b)), span(now)),
+                    )),
+                    Some((a, b, Follow::Edited(now))) => Some(finding(
+                        Problem::Changed,
+                        format!("{} of {p}: edited (now {})", span((a, b)), span(now)),
+                    )),
+                    Some((a, b, Follow::Unsure)) => Some(finding(
+                        Problem::Changed,
+                        format!("{} of {p}: cannot tell where they are now", span((a, b))),
+                    )),
+                    Some((a, b, Follow::Deleted)) => Some(finding(
+                        Problem::Changed,
+                        format!("{} of {p}: deleted", span((a, b))),
+                    )),
+                    None => Some(finding(
+                        Problem::Changed,
+                        format!("{p} differs from the import commit"),
+                    )),
+                };
             }
         }
         None
@@ -1119,13 +1425,14 @@ fn link_cite(dest: &str) -> Option<Cite> {
     if path.is_empty() {
         return None;
     }
-    let line = fragment
-        .and_then(|f| f.strip_prefix('L'))
-        .and_then(|f| f.split_once("-L").map_or(f, |(_, end)| end).parse().ok());
+    let lines = fragment.and_then(|f| f.strip_prefix('L')).and_then(|f| {
+        let (a, b) = f.split_once("-L").unwrap_or((f, f));
+        Some((a.parse().ok()?, b.parse().ok()?)).map(|(a, b): (usize, usize)| (a.min(b), a.max(b)))
+    });
     let rooted = path.starts_with('/');
     Some(Cite {
         path: path.trim_start_matches('/').to_string(),
-        line,
+        lines,
         rooted,
     })
 }
@@ -1167,7 +1474,7 @@ fn code_cite(code: &str) -> Option<Cite> {
     if code.contains("://") || code.chars().any(char::is_whitespace) {
         return None;
     }
-    let (path, line) = split_line(code);
+    let (path, lines) = split_range(code);
     let bare = path.trim_start_matches("~/").trim_start_matches('/');
     if bare.is_empty()
         || !bare
@@ -1184,16 +1491,9 @@ fn code_cite(code: &str) -> Option<Cite> {
     }
     Some(Cite {
         path: path.trim_end_matches('/').to_string(),
-        line,
+        lines,
         rooted: false,
     })
-}
-
-/// `path:12`, `path:12-14`, `path:12:5` or `path#L12` into the path and
-/// its last line.
-fn split_line(word: &str) -> (&str, Option<usize>) {
-    let (path, lines) = split_range(word);
-    (path, lines.map(|(_, last)| last))
 }
 
 /// `path:12`, `path:12-14`, `path:12:5` or `path#L12` into the path and

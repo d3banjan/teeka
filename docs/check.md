@@ -88,6 +88,10 @@ r/plan.md:7: warning: unknown commit: https://github.com/o/r/commit/abc1234def
 r/plan.md:9: warning: changed since import: src/a.py (src/a.py differs
 from the import commit)
 r/plan.md:12: warning: drifted quote: src/a.py (1 of 2 lines found in src/a.py)
+r/plan.md:14: warning: moved since import: src/b.py:3-4 (lines 3-4 of
+src/b.py: now lines 5-6)
+r/plan.md:15: warning: changed since import: src/b.py#L9 (line 9 of
+src/b.py: edited (now line 11))
 ```
 
 (`r/` is the import's folder; long lines are wrapped here, not in the
@@ -101,7 +105,9 @@ output.)
 | line out of range | past the end of the file (`:0` names the whole file) | yes |
 | unknown commit | a linked commit of the source that its history does not have | no, a warning |
 | drifted quote | the block has lines its file does not | no, a warning |
-| changed since import | the cited source file differs at the source's HEAD (renamed counts) | no, a warning |
+| changed since import | the cited source file differs in the source's working tree, committed or not; for a citation with lines, those lines were edited, deleted, or can no longer be told apart from a copy | no, a warning |
+| moved since import | the cited lines are unchanged in the source's working tree, at other line numbers | no, a warning |
+| deleted since import | the cited file was in the source at the import commit and is gone from its working tree (renamed counts) | no, a warning |
 | added to the source after import | the file is in the source's working tree, committed after the import commit | no, a warning |
 | not in the source's history | the file is only in the source's working tree, never committed | no, a warning |
 
@@ -118,6 +124,27 @@ a comma (`rust,quote=a.rs`).
 Unknown commits are warnings because a commit can be in the remote and not
 in this clone. Drifted quotes are warnings too.
 
+### Cited lines in a changed file
+
+A citation with lines (`src/a.py:3-4`, `src/a.py#L3-L4`) into a file
+that changed since the import is followed to its copy in the source's
+working tree (edits not committed yet included), so a line added
+elsewhere in the file does not flag it. The lines are carried through
+each first-parent commit up to HEAD that changed the file, then to the
+working tree, in order: whole lines across each diff, then words inside
+edited lines (see [reanchor.md](reanchor.md), "With history"). They are
+unchanged only when that walk and a context search on the latest copy
+agree; then nothing is reported if the line numbers are the same, and
+"moved since import" with the new numbers if not. Anything else is
+"changed since import", saying whether the lines were edited, deleted,
+or now match several copies. When HEAD does not descend from the import
+commit (a rewritten history), the import commit's copy is compared with
+the latest directly. A commit after which the file is gone, a symlink or
+a submodule is skipped. Blank lines at either end of the range move with
+the lines between them. A citation without lines, or of blank lines only,
+keeps the per-file warning. A source with no working tree (a bare clone) is
+read at HEAD.
+
 The exit code is 1 when any citation breaks, 0 when there are only warnings
 or nothing to report, and that of the error's class when the check could not
 run (see [Exit codes](../README.md#exit-codes)). A source that
@@ -133,7 +160,13 @@ flowchart LR
     W -- no --> S{imported note?}
     S -- yes --> G[source tree at import commit]
     G -- found --> OK
-    G -- differs at HEAD --> CH[warning: changed]
+    G -- gone now --> D[warning: deleted]
+    G -- differs now --> L{cites lines?}
+    L -- no --> CH[warning: changed]
+    L -- yes --> F[follow them through<br/>each commit to the working tree]
+    F -- same lines --> OK
+    F -- other lines --> MV[warning: moved]
+    F -- edited, deleted<br/>or ambiguous --> CH
     G -- working tree only --> U[warning: added later,<br/>or not in history]
     G -- not found --> M[missing]
     S -- no --> M
