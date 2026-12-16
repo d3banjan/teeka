@@ -18,7 +18,7 @@ fn common_prefix(a: &[char], b: &[char]) -> usize {
 }
 
 /// Every start index where `pat` occurs in `text`.
-fn occurrences(text: &[char], pat: &[char]) -> Vec<usize> {
+pub(crate) fn occurrences(text: &[char], pat: &[char]) -> Vec<usize> {
     if pat.is_empty() || pat.len() > text.len() {
         return Vec::new();
     }

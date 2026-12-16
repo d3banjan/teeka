@@ -8,10 +8,12 @@
 //!
 //! All offsets are Unicode code points, end exclusive.
 
+mod history;
 mod search;
 mod selector;
 mod snapshot;
 
+pub use history::{Alignments, reanchor_history};
 pub use selector::{TextAnchor, TextPositionSelector, TextQuoteSelector, WireError};
 pub use snapshot::Snapshot;
 
@@ -147,12 +149,17 @@ pub enum Status {
     Changed,
     /// Not found: the cited text is gone.
     Orphaned,
+    /// Several copies fit and nothing tells which one is the span: nothing
+    /// is anchored, and a reviewer decides. Only history re-anchoring
+    /// ([`reanchor_history`]) says this.
+    Ambiguous,
 }
 
 impl Status {
-    /// True when the cited text is no longer what was quoted.
+    /// True when the cited text is no longer what was quoted, or can no
+    /// longer be told apart from its copies.
     pub fn is_drift(self) -> bool {
-        matches!(self, Status::Changed | Status::Orphaned)
+        matches!(self, Status::Changed | Status::Orphaned | Status::Ambiguous)
     }
 }
 
@@ -166,6 +173,9 @@ pub enum Via {
     Quote,
     /// Approximate quote search.
     Fuzzy,
+    /// Carried through the diffs of a snapshot history, and confirmed by
+    /// the context ([`reanchor_history`]).
+    History,
     /// Not found.
     None,
 }
@@ -180,8 +190,8 @@ pub struct Resolution {
 
 /// Find `anchor`'s span in `new`, from the selectors alone.
 ///
-/// History is not consulted: document text has permanent line IDs from the
-/// store, so this is for source snapshots and for phrases inside a line.
+/// History is not consulted. When older snapshots of the source are at
+/// hand, [`reanchor_history`] uses their diffs and guesses far less.
 pub fn reanchor(anchor: &TextAnchor, new: &str, opts: &Options) -> Resolution {
     let t = chars(new);
     let q = &anchor.quote;
