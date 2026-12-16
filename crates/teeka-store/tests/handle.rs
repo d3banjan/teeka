@@ -205,3 +205,44 @@ fn a_failed_write_takes_away_the_folders_it_made() {
     assert!(root.write(&long, b"a\n").is_err());
     assert!(!ws.path().join("fresh").exists());
 }
+
+#[test]
+fn a_folder_is_removed_whole_without_following_a_symlink() {
+    let ws = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("keep.md"), "k\n").unwrap();
+    std::fs::create_dir_all(ws.path().join("cache/deep")).unwrap();
+    std::fs::write(ws.path().join("cache/deep/a"), "a\n").unwrap();
+    // A symlink inside is removed, not followed.
+    symlink(outside.path(), ws.path().join("cache/deep/out")).unwrap();
+    let root = Root::open(ws.path()).unwrap();
+    root.remove_dir_all("cache").unwrap();
+    assert!(ws.path().join("cache").symlink_metadata().is_err());
+    assert!(outside.path().join("keep.md").is_file());
+    // Nothing there is fine.
+    root.remove_dir_all("cache").unwrap();
+    // A folder swapped for a symlink, or one on the way, is refused and
+    // nothing behind it goes.
+    symlink(outside.path(), ws.path().join("cache")).unwrap();
+    for rel in ["cache", "cache/sub"] {
+        let err = root.remove_dir_all(rel).unwrap_err();
+        assert!(symlink_in(&err).is_some(), "{rel}: {err}");
+    }
+    assert!(outside.path().join("keep.md").is_file());
+    // The refused symlink itself stays.
+    assert!(
+        ws.path()
+            .join("cache")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    // A missing folder on the way is nothing to remove.
+    root.remove_dir_all("none/sub").unwrap();
+    // A file is not a folder, and the error names it.
+    std::fs::write(ws.path().join("file"), "f\n").unwrap();
+    let err = root.remove_dir_all("file").unwrap_err();
+    assert!(err.to_string().contains("file"), "{err}");
+    assert!(ws.path().join("file").is_file());
+}
