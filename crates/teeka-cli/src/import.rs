@@ -1,6 +1,7 @@
 //! `teeka import`: bring an existing project's notes into a teeka
 //! workspace without touching the original. See `docs/import.md`.
 
+use crate::error::{Class, Error};
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -87,11 +88,18 @@ pub struct Applied {
 ///
 /// The source must be the top of a git repository that neither holds the
 /// workspace nor overlaps the destination; files it ignores are left out.
-pub fn plan(workspace: &Path, source: &Path, into: &Path) -> Result<Plan, String> {
-    check_into(into)?;
+pub fn plan(workspace: &Path, source: &Path, into: &Path) -> Result<Plan, Error> {
+    check_into(into).map_err(Error::usage)?;
     // In NFC, as apply writes it, so every check sees the same spelling.
     let into = &PathBuf::from(teeka_store::canonical(&into.to_string_lossy()));
-    check_source(workspace, source, into)?;
+    // Only to sort the error: check_source reads it again.
+    if std::fs::symlink_metadata(source).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return Err(Error::not_found(format!(
+            "{}: no such folder",
+            source.display()
+        )));
+    }
+    check_source(workspace, source, into).map_err(Error::usage)?;
     let commit = git(source, &["rev-parse", "HEAD"])?.trim().to_string();
     let modified = modified_files(source)?;
     // Files are looked at through one handle on the source, never through
@@ -231,21 +239,23 @@ pub fn plan(workspace: &Path, source: &Path, into: &Path) -> Result<Plan, String
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 plan.id = next(plan.id, &workspace.join(IMPORTS))?;
             }
-            Err(e) => return Err(format!("{}: {e}", workspace.join(rel).display())),
+            Err(e) => return Err(format!("{}: {e}", workspace.join(rel).display()).into()),
         }
     }
 }
 
 /// Read plan `id` back from the workspace, with any edits made to it.
-pub fn read_plan(workspace: &Path, id: ImportId) -> Result<Plan, String> {
+pub fn read_plan(workspace: &Path, id: ImportId) -> Result<Plan, Error> {
     let file = workspace.join(plan_rel(id));
     let fail = |e: &dyn std::fmt::Display| format!("{}: {e}", file.display());
     let files = Root::open(workspace).map_err(|e| fail(&e))?;
     let text = files
         .read_to_string(&plan_rel(id))
         .map_err(|e| fail(&e))?
-        .ok_or_else(|| fail(&"no such plan"))?;
-    Plan::from_text(id, &text).map_err(|e| fail(&e))
+        .ok_or_else(|| Error::not_found(fail(&"no such plan")))?;
+    // The plan is the person's to edit; a line it cannot read is theirs
+    // to fix.
+    Plan::from_text(id, &text).map_err(|e| Error::refused(fail(&e)))
 }
 
 impl Plan {
@@ -445,7 +455,10 @@ pub(crate) type Read = Result<Plan, String>;
 pub(crate) fn plans(workspace: &Path) -> Result<Vec<(ImportId, Read)>, String> {
     Ok(plan_ids(workspace)?
         .into_iter()
-        .map(|n| (ImportId(n), read_plan(workspace, ImportId(n))))
+        .map(|n| {
+            let id = ImportId(n);
+            (id, read_plan(workspace, id).map_err(|e| e.message))
+        })
         .collect())
 }
 
@@ -661,22 +674,26 @@ fn git_paths(dir: &Path, args: &[&str]) -> Result<Vec<PathBuf>, String> {
 /// files, or any file outside the commit); and a copy under a symlink.
 /// Every copy is read before anything is staged, and if staging fails
 /// the proposal is denied, so a failed apply leaves nothing behind.
-pub fn apply(workspace: &Path, plan: &Plan) -> Result<Applied, String> {
+pub fn apply(workspace: &Path, plan: &Plan) -> Result<Applied, Error> {
     let open = plan
         .rows
         .iter()
         .filter(|r| r.action == Action::Review)
         .count();
     if open > 0 {
-        return Err(format!(
+        return Err(Error::refused(format!(
             "{}: {open} rows still to review; set each to copy or cite",
             plan.id
-        ));
+        )));
     }
     // Without these, apply could not tell if the source changed, and
     // SOURCE.md would cite files by a commit it does not know.
-    let missing =
-        |header: &str| format!("{}: the plan has no `{header}` line; plan again", plan.id);
+    let missing = |header: &str| {
+        Error::refused(format!(
+            "{}: the plan has no `{header}` line; plan again",
+            plan.id
+        ))
+    };
     let commit = plan
         .source
         .commit
@@ -689,7 +706,7 @@ pub fn apply(workspace: &Path, plan: &Plan) -> Result<Applied, String> {
         .ok_or_else(|| missing("# uncommitted:"))?;
     // The plan's `# source:` and `# into:` lines can be edited; check
     // them again, as plan did.
-    check_source(workspace, &plan.source.root, &plan.into)?;
+    check_source(workspace, &plan.source.root, &plan.into).map_err(Error::refused)?;
     check_unchanged(plan, commit, digest)?;
     check_rows(plan, commit)?;
     let in_commit = git_paths(
@@ -732,11 +749,12 @@ pub fn apply(workspace: &Path, plan: &Plan) -> Result<Applied, String> {
         }
         match read_copy(&source, &row.path) {
             Ok(text) => files.push((to, text)),
-            Err(e) => refused.push(e),
+            Err(e) if e.class == Class::Refused => refused.push(e.message),
+            Err(e) => return Err(e),
         }
     }
     if !refused.is_empty() {
-        return Err(refused.join("\n"));
+        return Err(Error::refused(refused.join("\n")));
     }
     // Again, now the copies are read: a file edited while they were read
     // would otherwise be staged as if it were the commit's.
@@ -751,7 +769,7 @@ pub fn apply(workspace: &Path, plan: &Plan) -> Result<Applied, String> {
     for q in store.proposals().map_err(|e| e.to_string())? {
         existing.extend(store.changed_paths(q).map_err(|e| e.to_string())?);
     }
-    check_clashes(&files, &existing)?;
+    check_clashes(&files, &existing).map_err(Error::refused)?;
     let p = store
         .open_proposal(&intent(plan, commit))
         .map_err(|e| e.to_string())?;
@@ -763,7 +781,7 @@ pub fn apply(workspace: &Path, plan: &Plan) -> Result<Applied, String> {
         .collect();
     if let Err(e) = store.stage_new_files(p, &staged) {
         let _ = store.deny(p);
-        return Err(e.to_string());
+        return Err(e.into());
     }
     Ok(Applied {
         copied: files.len() - 1,
@@ -779,7 +797,7 @@ pub fn apply(workspace: &Path, plan: &Plan) -> Result<Applied, String> {
 /// Refuse a source whose commit, set of uncommitted files, or any file
 /// outside the commit is not what the plan recorded, so `SOURCE.md`
 /// describes the files that are copied.
-fn check_unchanged(plan: &Plan, commit: &str, digest: &str) -> Result<(), String> {
+fn check_unchanged(plan: &Plan, commit: &str, digest: &str) -> Result<(), Error> {
     let root = &plan.source.root;
     let now = git(root, &["rev-parse", "HEAD"])?;
     let modified = modified_files(root)?;
@@ -787,13 +805,30 @@ fn check_unchanged(plan: &Plan, commit: &str, digest: &str) -> Result<(), String
     planned.sort();
     let changed = uncommitted_digest(root, &modified)? != digest;
     if now.trim() != commit || modified != planned || changed {
-        return Err(format!(
+        return Err(Error::refused(format!(
             "{} changed since {} was planned; plan again",
             root.display(),
             plan.id
-        ));
+        ))
+        .next(format!(
+            "teeka import plan {} --into {}",
+            shell_word(&root.display().to_string()),
+            shell_word(&plan.into.display().to_string())
+        )));
     }
     Ok(())
+}
+
+/// `s` as one word for a POSIX shell, so a `next:` command runs as
+/// shown: as it is if it is made only of characters no shell treats
+/// specially, else in single quotes.
+fn shell_word(s: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+:@,=%".contains(c);
+    if !s.is_empty() && s.chars().all(plain) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
 }
 
 /// Refuse a plan whose rows are not exactly the source's files, one row
@@ -801,7 +836,8 @@ fn check_unchanged(plan: &Plan, commit: &str, digest: &str) -> Result<(), String
 /// `SOURCE.md`, and an extra one (a typo, an ignored file, a path outside
 /// the source, a second row for a file) would copy or cite something the
 /// plan never checked.
-fn check_rows(plan: &Plan, commit: &str) -> Result<(), String> {
+/// Git failing is a failure; rows that don't match the source are refused.
+fn check_rows(plan: &Plan, commit: &str) -> Result<(), Error> {
     let root = &plan.source.root;
     // The commit too, for files deleted in the index since.
     let source: std::collections::HashSet<PathBuf> = git_paths(root, &["ls-files", "-z"])?
@@ -823,13 +859,13 @@ fn check_rows(plan: &Plan, commit: &str) -> Result<(), String> {
         }
     }
     if !extra.is_empty() {
-        return Err(format!(
+        return Err(Error::refused(format!(
             "{}: {} rows are not one per source file (a second row, or a file the \
              source does not have): {}",
             plan.id,
             extra.len(),
             shown(extra.iter().copied())
-        ));
+        )));
     }
     let mut missing: Vec<&Path> = source
         .iter()
@@ -840,12 +876,12 @@ fn check_rows(plan: &Plan, commit: &str) -> Result<(), String> {
         return Ok(());
     }
     missing.sort();
-    Err(format!(
+    Err(Error::refused(format!(
         "{}: {} source files have no row (every file needs copy or cite): {}",
         plan.id,
         missing.len(),
         shown(missing.into_iter())
-    ))
+    )))
 }
 
 /// The first five paths, then `...` if there are more.
@@ -912,31 +948,36 @@ fn fold(name: &str) -> String {
 /// The text of a `copy` row, read from the source through its handle:
 /// never through a symlink (which could point outside the source), and
 /// never a FIFO or other file that is not a regular one.
-fn read_copy(source: &Root, path: &Path) -> Result<String, String> {
+/// A copy teeka won't make is refused; a read that fails is a failure.
+fn read_copy(source: &Root, path: &Path) -> Result<String, Error> {
     let from = source.path().join(path);
     let rel = path
         .to_str()
-        .ok_or_else(|| format!("not a UTF-8 path: {}", from.display()))?;
+        .ok_or_else(|| Error::refused(format!("not a UTF-8 path: {}", from.display())))?;
     let bytes = match source.read(rel) {
         Ok(Some(bytes)) => bytes,
-        Ok(None) => return Err(format!("{}: not found", from.display())),
+        Ok(None) => return Err(Error::refused(format!("{}: not found", from.display()))),
         Err(e) if teeka_store::handle::symlink_in(&e).is_some() => {
-            return Err(format!(
+            return Err(Error::refused(format!(
                 "{}: {e}, which could point outside {}",
                 from.display(),
                 source.path().display()
-            ));
+            )));
         }
         Err(e) if teeka_store::handle::not_a_file_in(&e).is_some() => {
-            return Err(format!(
+            return Err(Error::refused(format!(
                 "{}: not a regular file; cite it instead",
                 from.display()
-            ));
+            )));
         }
-        Err(e) => return Err(format!("{}: {e}", from.display())),
+        Err(e) => return Err(Error::from(format!("{}: {e}", from.display()))),
     };
-    String::from_utf8(bytes)
-        .map_err(|_| format!("{}: not UTF-8 text; cite it instead", from.display()))
+    String::from_utf8(bytes).map_err(|_| {
+        Error::refused(format!(
+            "{}: not UTF-8 text; cite it instead",
+            from.display()
+        ))
+    })
 }
 
 /// `Import <source name>@<short commit>`.

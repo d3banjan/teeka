@@ -119,7 +119,7 @@ fn apply_refuses_a_plan_with_rows_left_to_review() {
     let ws = tempfile::tempdir().unwrap();
     let plan = import::plan(ws.path(), src.path(), Path::new("projects/demo")).unwrap();
     let err = import::apply(ws.path(), &plan).unwrap_err();
-    assert!(err.contains("review"), "{err}");
+    assert!(err.message.contains("review"), "{err}");
     assert!(
         Store::open(ws.path())
             .unwrap()
@@ -156,7 +156,7 @@ fn apply_refuses_a_source_that_moved_on_since_the_plan() {
     let plan = settled_plan(ws.path(), src.path());
     git(src.path(), &["commit", "-q", "-am", "later"]);
     let err = import::apply(ws.path(), &plan).unwrap_err();
-    assert!(err.contains("plan again"), "{err}");
+    assert!(err.message.contains("plan again"), "{err}");
 
     // Another tracked file edited but not committed.
     let src = project();
@@ -164,7 +164,7 @@ fn apply_refuses_a_source_that_moved_on_since_the_plan() {
     let plan = settled_plan(ws.path(), src.path());
     write(src.path(), "AGENTS.md", "# Agents, edited after the plan\n");
     let err = import::apply(ws.path(), &plan).unwrap_err();
-    assert!(err.contains("plan again"), "{err}");
+    assert!(err.message.contains("plan again"), "{err}");
     assert!(
         Store::open(ws.path())
             .unwrap()
@@ -193,7 +193,7 @@ fn apply_refuses_to_copy_through_a_symlink() {
         Action::Copy
     );
     let err = import::apply(ws.path(), &plan).unwrap_err();
-    assert!(err.contains("symlink"), "{err}");
+    assert!(err.message.contains("symlink"), "{err}");
     assert!(
         Store::open(ws.path())
             .unwrap()
@@ -255,7 +255,7 @@ fn apply_refuses_when_a_file_outside_the_commit_changed_since_the_plan() {
     let plan = settled_plan(ws.path(), src.path());
     write(src.path(), "scratch/idea.md", "untracked idea, rewritten\n");
     let err = import::apply(ws.path(), &plan).unwrap_err();
-    assert!(err.contains("plan again"), "{err}");
+    assert!(err.message.contains("plan again"), "{err}");
 
     // A file already modified when planned, edited again.
     let src = project();
@@ -267,7 +267,7 @@ fn apply_refuses_when_a_file_outside_the_commit_changed_since_the_plan() {
         "Check the baseline first, twice.\n",
     );
     let err = import::apply(ws.path(), &plan).unwrap_err();
-    assert!(err.contains("plan again"), "{err}");
+    assert!(err.message.contains("plan again"), "{err}");
 }
 
 #[test]
@@ -277,7 +277,7 @@ fn apply_refuses_a_plan_that_lost_a_row() {
     let mut plan = settled_plan(ws.path(), src.path());
     plan.rows.retain(|r| r.path != Path::new("data/run.csv"));
     let err = import::apply(ws.path(), &plan).unwrap_err();
-    assert!(err.contains("data/run.csv"), "{err}");
+    assert!(err.message.contains("data/run.csv"), "{err}");
     assert!(
         Store::open(ws.path())
             .unwrap()
@@ -295,7 +295,7 @@ fn apply_refuses_a_plan_that_lost_the_row_of_a_file_deleted_in_the_index() {
     let mut plan = settled_plan(ws.path(), src.path());
     plan.rows.retain(|r| r.path != Path::new("data/run.csv"));
     let err = import::apply(ws.path(), &plan).unwrap_err();
-    assert!(err.contains("data/run.csv"), "{err}");
+    assert!(err.message.contains("data/run.csv"), "{err}");
 }
 
 #[test]
@@ -314,7 +314,7 @@ fn apply_refuses_a_plan_without_its_commit_or_digest() {
         std::fs::write(&file, edited).unwrap();
         let plan = import::read_plan(ws.path(), ImportId(1)).unwrap();
         let err = import::apply(ws.path(), &plan).unwrap_err();
-        assert!(err.contains(header), "{err}");
+        assert!(err.message.contains(header), "{err}");
     }
     assert!(
         Store::open(ws.path())
@@ -372,7 +372,7 @@ fn apply_refuses_to_copy_a_fifo_rather_than_block_on_it() {
         Action::Copy
     );
     let err = import::apply(ws.path(), &plan).unwrap_err();
-    assert!(err.contains("not a regular file"), "{err}");
+    assert!(err.message.contains("not a regular file"), "{err}");
 }
 
 /// Each edit adds a row the source does not list as its own.
@@ -393,7 +393,7 @@ fn apply_refuses_a_row_for_a_file_the_source_does_not_have() {
         std::fs::write(&file, text).unwrap();
         let plan = import::read_plan(ws.path(), ImportId(1)).unwrap();
         let err = import::apply(ws.path(), &plan).unwrap_err();
-        assert!(err.contains(expect), "{extra:?}: {err}");
+        assert!(err.message.contains(expect), "{extra:?}: {err}");
         assert!(
             Store::open(ws.path())
                 .unwrap()
@@ -459,7 +459,7 @@ fn apply_checks_a_change_git_diff_hides() {
     let plan = settled_plan(ws.path(), d);
     write(d, "AGENTS.md", "# Agents, edited twice\n");
     let err = import::apply(ws.path(), &plan).unwrap_err();
-    assert!(err.contains("plan again"), "{err}");
+    assert!(err.message.contains("plan again"), "{err}");
 }
 
 #[test]
@@ -482,7 +482,10 @@ fn apply_names_every_copy_it_cannot_make_at_once() {
     .unwrap();
     let plan = import::read_plan(ws.path(), ImportId(1)).unwrap();
     let err = import::apply(ws.path(), &plan).unwrap_err();
-    assert!(err.contains("one.md") && err.contains("two.md"), "{err}");
+    assert!(
+        err.message.contains("one.md") && err.message.contains("two.md"),
+        "{err}"
+    );
 }
 
 /// On macOS and Windows `Notes.md` and `notes.md` are one file.
@@ -512,7 +515,7 @@ fn apply_refuses_copies_whose_names_differ_only_in_case() {
     }
     let err = import::apply(ws.path(), &plan).unwrap_err();
     assert!(
-        err.contains("Notes.md") && err.contains("notes.md"),
+        err.message.contains("Notes.md") && err.message.contains("notes.md"),
         "{err}"
     );
     assert!(
@@ -534,7 +537,7 @@ fn apply_refuses_a_copy_whose_name_differs_from_a_tracked_file_only_in_case() {
     let plan = settled_plan(ws.path(), src.path());
     let err = import::apply(ws.path(), &plan).unwrap_err();
     assert!(
-        err.contains("AGENTS.md") && err.contains("agents.md"),
+        err.message.contains("AGENTS.md") && err.message.contains("agents.md"),
         "{err}"
     );
 }
@@ -564,7 +567,7 @@ fn a_note_under_a_folder_named_like_the_source_note_is_cited() {
     .unwrap();
     let plan = import::read_plan(ws.path(), ImportId(1)).unwrap();
     let err = import::apply(ws.path(), &plan).unwrap_err();
-    assert!(err.contains("projects/demo/SOURCE.md"), "{err}");
+    assert!(err.message.contains("projects/demo/SOURCE.md"), "{err}");
 }
 
 #[test]
@@ -581,7 +584,7 @@ fn apply_refuses_a_copy_that_clashes_in_case_with_another_open_proposal() {
     let plan = settled_plan(ws.path(), src.path());
     let err = import::apply(ws.path(), &plan).unwrap_err();
     assert!(
-        err.contains("AGENTS.md") && err.contains("agents.md"),
+        err.message.contains("AGENTS.md") && err.message.contains("agents.md"),
         "{err}"
     );
 }
@@ -613,7 +616,7 @@ fn apply_refuses_a_plan_edited_to_import_into_its_own_source() {
     std::fs::write(&file, text).unwrap();
     let plan = import::read_plan(ws.path(), ImportId(1)).unwrap();
     let err = import::apply(ws.path(), &plan).unwrap_err();
-    assert!(err.contains("overlap"), "{err}");
+    assert!(err.message.contains("overlap"), "{err}");
 }
 
 #[test]
@@ -634,10 +637,11 @@ fn importing_again_after_approval_says_the_files_are_already_there() {
     let plan = import::read_plan(ws.path(), ImportId(2)).unwrap();
     let err = import::apply(ws.path(), &plan).unwrap_err();
     assert!(
-        err.contains("projects/demo/SOURCE.md is already tracked"),
+        err.message
+            .contains("projects/demo/SOURCE.md is already tracked"),
         "{err}"
     );
-    assert!(!err.contains("twice"), "{err}");
+    assert!(!err.message.contains("twice"), "{err}");
 }
 
 #[test]
@@ -675,7 +679,8 @@ fn a_copy_is_stored_under_its_name_in_unicode_nfc() {
     }
     let err = import::apply(ws.path(), &plan).unwrap_err();
     assert!(
-        err.contains("cafe\u{301}.md and caf\u{e9}.md differ only in Unicode form"),
+        err.message
+            .contains("cafe\u{301}.md and caf\u{e9}.md differ only in Unicode form"),
         "{err}"
     );
 }

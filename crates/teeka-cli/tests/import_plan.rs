@@ -88,7 +88,7 @@ fn a_plan_that_cannot_be_written_leaves_no_plan_file() {
     write(src.path(), "we\tird.txt", "a tab in its name\n");
     let ws = tempfile::tempdir().unwrap();
     let err = import::plan(ws.path(), src.path(), Path::new("projects/demo")).unwrap_err();
-    assert!(err.contains("tab"), "{err}");
+    assert!(err.message.contains("tab"), "{err}");
     assert!(!ws.path().join(".teeka/imports/i1.tsv").exists());
 }
 
@@ -261,7 +261,7 @@ fn a_plan_refuses_a_source_that_is_not_the_top_of_its_repository() {
     let src = project();
     let ws = tempfile::tempdir().unwrap();
     let err = import::plan(ws.path(), &src.path().join("memory"), Path::new("p/demo")).unwrap_err();
-    assert!(err.contains("top of a git repository"), "{err}");
+    assert!(err.message.contains("top of a git repository"), "{err}");
 }
 
 #[test]
@@ -270,9 +270,9 @@ fn a_plan_refuses_a_source_that_holds_the_workspace() {
     let ws = src.path().join("ws");
     std::fs::create_dir(&ws).unwrap();
     let err = import::plan(&ws, src.path(), Path::new("p/demo")).unwrap_err();
-    assert!(err.contains("inside the source"), "{err}");
+    assert!(err.message.contains("inside the source"), "{err}");
     let err = import::plan(src.path(), src.path(), Path::new("p/demo")).unwrap_err();
-    assert!(err.contains("inside the source"), "{err}");
+    assert!(err.message.contains("inside the source"), "{err}");
 }
 
 #[test]
@@ -284,7 +284,7 @@ fn a_plan_with_a_header_given_twice_is_refused() {
     let text = std::fs::read_to_string(&file).unwrap();
     std::fs::write(&file, format!("# into: elsewhere\n{text}")).unwrap();
     let err = import::read_plan(ws.path(), ImportId(1)).unwrap_err();
-    assert!(err.contains("into"), "{err}");
+    assert!(err.message.contains("into"), "{err}");
 }
 
 /// Changes git's own diff does not show: a file marked assume-unchanged,
@@ -351,7 +351,7 @@ fn a_plan_is_never_written_through_a_symlink() {
     std::fs::create_dir(ws.path().join(".teeka")).unwrap();
     std::os::unix::fs::symlink(outside.path(), ws.path().join(".teeka/imports")).unwrap();
     let err = import::plan(ws.path(), src.path(), Path::new("projects/demo")).unwrap_err();
-    assert!(err.contains("symlink"), "{err}");
+    assert!(err.message.contains("symlink"), "{err}");
     assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
 }
 
@@ -366,7 +366,7 @@ fn a_plan_refuses_a_destination_inside_the_source() {
     git(&src, &["commit", "-q", "-m", "a"]);
     for into in ["vendor/demo/copy", "vendor/demo", "vendor"] {
         let err = import::plan(ws.path(), &src, Path::new(into)).unwrap_err();
-        assert!(err.contains("overlap"), "{into}: {err}");
+        assert!(err.message.contains("overlap"), "{into}: {err}");
     }
     // Beside it is fine.
     import::plan(ws.path(), &src, Path::new("projects/demo")).unwrap();
@@ -377,7 +377,7 @@ fn a_plan_refuses_a_workspace_not_yet_made_inside_the_source() {
     let src = project();
     let ws = src.path().join("later/ws");
     let err = import::plan(&ws, src.path(), Path::new("projects/demo")).unwrap_err();
-    assert!(err.contains("inside the source"), "{err}");
+    assert!(err.message.contains("inside the source"), "{err}");
     assert!(!src.path().join("later").exists());
 }
 
@@ -418,7 +418,7 @@ fn a_plan_file_with_the_highest_id_is_refused_not_wrapped() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join(format!("i{}.tsv", u64::MAX)), "").unwrap();
     let err = import::plan(ws.path(), src.path(), Path::new("projects/demo")).unwrap_err();
-    assert!(err.contains("no import ID"), "{err}");
+    assert!(err.message.contains("no import ID"), "{err}");
 }
 
 #[test]
@@ -427,7 +427,7 @@ fn a_plan_refuses_a_destination_the_store_would_refuse() {
     let ws = tempfile::tempdir().unwrap();
     for into in ["a:b", "notes//x", "notes/./x", "notes/.teeka-x"] {
         let err = import::plan(ws.path(), src.path(), Path::new(into)).unwrap_err();
-        assert!(err.contains("not a plain path"), "{into}: {err}");
+        assert!(err.message.contains("not a plain path"), "{into}: {err}");
     }
 }
 
@@ -457,10 +457,10 @@ fn overlap_with_the_source_is_judged_ignoring_case() {
     git(&src, &["add", "-A"]);
     git(&src, &["commit", "-q", "-m", "a"]);
     let err = import::plan(ws.path(), &src, Path::new("vendor/lean/copied")).unwrap_err();
-    assert!(err.contains("overlap"), "{err}");
+    assert!(err.message.contains("overlap"), "{err}");
     let inside = ws.path().join("vendor/lean/ws");
     let err = import::plan(&inside, &src, Path::new("projects/demo")).unwrap_err();
-    assert!(err.contains("inside the source"), "{err}");
+    assert!(err.message.contains("inside the source"), "{err}");
 }
 
 #[test]

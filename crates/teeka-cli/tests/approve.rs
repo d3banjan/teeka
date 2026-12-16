@@ -68,7 +68,7 @@ fn approve_refuses_to_overwrite_a_file_teeka_does_not_know() {
     std::fs::write(&file, "someone else's\n").unwrap();
 
     let err = workspace::approve(ws.path(), p).unwrap_err();
-    assert!(err.contains("projects/demo/notes.md"), "{err}");
+    assert!(err.message.contains("projects/demo/notes.md"), "{err}");
     // Nothing was approved, and the file is as it was.
     let store = Store::open(ws.path()).unwrap();
     assert_eq!(store.proposals().unwrap(), [p]);
@@ -84,7 +84,7 @@ fn approve_refuses_to_write_through_a_symlink() {
     std::os::unix::fs::symlink(outside.path(), ws.path().join("projects")).unwrap();
 
     let err = workspace::approve(ws.path(), p).unwrap_err();
-    assert!(err.contains("symlink"), "{err}");
+    assert!(err.message.contains("symlink"), "{err}");
     // Nothing was approved, and nothing was written outside the workspace.
     let store = Store::open(ws.path()).unwrap();
     assert_eq!(store.proposals().unwrap(), [p]);
@@ -200,7 +200,7 @@ fn a_file_in_the_way_of_a_temp_file_is_named_and_kept() {
 
     let err = workspace::approve(ws.path(), p).unwrap_err();
     assert!(
-        err.contains(".teeka-new.notes.md") && err.contains("remove"),
+        err.message.contains(".teeka-new.notes.md") && err.message.contains("remove"),
         "{err}"
     );
     assert_eq!(std::fs::read_to_string(&tmp).unwrap(), "half written");
@@ -269,7 +269,10 @@ fn every_file_in_the_way_is_named_at_once() {
     }
     let err = workspace::approve(ws.path(), p).unwrap_err();
     for name in ["a", "b", "c"] {
-        assert!(err.contains(&format!(".teeka-new.{name}.md")), "{err}");
+        assert!(
+            err.message.contains(&format!(".teeka-new.{name}.md")),
+            "{err}"
+        );
     }
     assert_eq!(Store::open(ws.path()).unwrap().proposals().unwrap(), [p]);
 }
@@ -304,7 +307,7 @@ fn write_keeps_going_past_a_file_it_cannot_write() {
     std::fs::create_dir_all(ws.path().join("projects/demo/a.md")).unwrap();
 
     let err = workspace::write(ws.path()).unwrap_err();
-    assert!(err.contains("projects/demo/a.md"), "{err}");
+    assert!(err.message.contains("projects/demo/a.md"), "{err}");
     assert_eq!(
         std::fs::read_to_string(ws.path().join("projects/demo/b.md")).unwrap(),
         "b\n"
@@ -373,8 +376,8 @@ fn an_approve_that_cannot_close_its_proposal_still_stands() {
     // Logged, then the proposal file cannot be removed.
     let err = workspace::approve(ws.path(), p).unwrap_err();
     std::fs::set_permissions(&proposals, std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(err.contains("is approved"), "{err}");
-    assert!(err.contains("teeka write"), "{err}");
+    assert!(err.message.contains("is approved"), "{err}");
+    assert!(err.message.contains("teeka write"), "{err}");
 
     // The next run closes it and writes its files.
     assert_eq!(
