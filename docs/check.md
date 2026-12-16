@@ -135,6 +135,9 @@ output.)
 | deleted since import | the cited file was in the source at the import commit and is gone from its working tree (renamed counts) | no, a warning |
 | added to the source after import | the file is in the source's working tree, committed after the import commit | no, a warning |
 | not in the source's history | the file is only in the source's working tree, never committed | no, a warning |
+| flagged | a span with open flags ([flag.md](flag.md)) | no, a warning |
+| blocker | a span with an open blocker flag | yes |
+| rests on a flagged span | a citation of a flagged span, directly or through other notes | no, a warning |
 
 A quote is checked line by line against the file at the import commit (or
 the approved note), ignoring indentation, blank lines and lines with an
